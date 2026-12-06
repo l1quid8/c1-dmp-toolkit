@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sys
+import time
 import tkinter as tk
 from types import SimpleNamespace
 
@@ -175,8 +176,12 @@ def test_open_popup_closes_when_its_scrolling_anchor_moves(root):
     assert combo._popup is not None
 
     holder.place_configure(y=100)
-    root.after(100, root.quit)
-    root.mainloop()
+    # The watcher polls every 40 ms; a slow CI machine can miss a fixed
+    # 100 ms window, so give it up to 5 s to notice the move.
+    deadline = time.monotonic() + 5
+    while combo._popup is not None and time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.02)
 
     assert combo._popup is None
 

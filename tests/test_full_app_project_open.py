@@ -37,20 +37,36 @@ def test_full_app_opens_seven_rsp_project_and_switches_to_riser(tmp_path):
         application = app.App()
         errors = []
         application.root.report_callback_exception = lambda *args: errors.append(args)
+        def check_and_exit():
+            # Check from inside the event loop and exit directly. root.quit()
+            # is not enough: on Windows, CTk runs an update() before entering
+            # mainloop, and a quit requested during it is reset when mainloop
+            # starts, so the process would wait forever.
+            try:
+                assert not errors, errors
+                assert application.editor.tabs.get() == 'RISER'
+                assert application.editor.riser_tab.canvas.winfo_ismapped()
+                assert not application.editor.tabs.tab('RSP/POWER').winfo_ismapped()
+                assert not application.editor.tabs.tab('SPLITTERS').winfo_ismapped()
+                assert len(application.session.design.rsps) == 7
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+                sys.stderr.flush()
+                os._exit(1)
+            print('PROJECT_OPEN_OK', flush=True)
+            os._exit(0)
         def open_project():
-            application._open_session_path(Path(sys.argv[1]))
-            application.editor.tabs.set('RISER')
+            try:
+                application._open_session_path(Path(sys.argv[1]))
+                application.editor.tabs.set('RISER')
+            finally:
+                # Let the opened editor lay itself out before checking it.
+                application.root.after(1000, check_and_exit)
         application.root.after(0, open_project)
-        application.root.after(1000, application.root.quit)
         application.run()
-        assert not errors, errors
-        assert application.editor.tabs.get() == 'RISER'
-        assert application.editor.riser_tab.canvas.winfo_ismapped()
-        assert not application.editor.tabs.tab('RSP/POWER').winfo_ismapped()
-        assert not application.editor.tabs.tab('SPLITTERS').winfo_ismapped()
-        assert len(application.session.design.rsps) == 7
-        print('PROJECT_OPEN_OK', flush=True)
-        os._exit(0)
+        print('MAINLOOP_RETURNED', flush=True)
+        os._exit(1)
     ''')
     result = subprocess.run([sys.executable, '-c', script, str(project)], cwd=ROOT,
                             capture_output=True, text=True, timeout=90)

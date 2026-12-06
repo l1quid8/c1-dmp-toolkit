@@ -20,12 +20,18 @@ def application(monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "output_dir", lambda: tmp_path)
     monkeypatch.setattr(app_module, "list_recent_sessions", lambda **_kw: [])
     monkeypatch.setattr(app_module.App, "_check_for_updates", lambda *a, **kw: None)
-    try:
-        application = app_module.App()
-    except tk.TclError as exc:
-        if "display" in str(exc).lower():
-            pytest.skip("Tk display unavailable")
-        raise
+    for attempt in range(2):
+        try:
+            application = app_module.App()
+            break
+        except tk.TclError as exc:
+            if "display" in str(exc).lower():
+                pytest.skip("Tk display unavailable")
+            # Windows CI occasionally fails to load Tcl's init scripts for a
+            # new interpreter ("invalid command name tcl_findLibrary"); that
+            # is the runner, not the app, so try once more.
+            if attempt or "tcl_findLibrary" not in str(exc):
+                raise
     try:
         application.root.update_idletasks()
         yield application
