@@ -1982,7 +1982,7 @@ class App:
         ctk.CTkLabel(form, text="Passphrase", text_color=theme.TEXT,
                      font=theme.ui_font(theme.SIZE["body"])).grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(4, 2))
-        pass_var = ctk.StringVar(value="")
+        pass_var = ctk.StringVar(dlg, value="")
         ctk.CTkEntry(form, textvariable=pass_var, show="•",
                      fg_color=theme.SURFACE, border_color=theme.BORDER_STRONG,
                      text_color=theme.TEXT,
@@ -2307,7 +2307,7 @@ class App:
         form.pack(fill="x", padx=20)
         form.columnconfigure(0, weight=1)
         path_var = ctk.StringVar(value="")
-        pass_var = ctk.StringVar(value="")
+        pass_var = ctk.StringVar(dlg, value="")
 
         ctk.CTkLabel(form, text="Encrypted account export",
                      text_color=theme.TEXT_TERTIARY,

@@ -79,12 +79,15 @@ def test_searchable_combo_filters_and_commits_a_valid_destination(root):
         command=selected.append,
     )
     combo.pack()
+    # Let the window settle first: the popup closes itself when its anchor
+    # moves, and a slow CI Mac can still be resizing the window here.
+    root.update()
     combo.set("Spare")
     combo._entry.delete(0, "end")
     combo._entry.insert(0, "rsp")
 
     combo._on_key_release(SimpleNamespace(keysym="p"))
-    root.update()
+    root.update_idletasks()
 
     assert combo._popup.get(0, "end") == ("RSP-2", "RSP-12")
     combo._popup.selection_set(0)
