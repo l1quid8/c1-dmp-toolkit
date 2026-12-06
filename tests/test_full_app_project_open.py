@@ -21,7 +21,9 @@ def test_full_app_opens_seven_rsp_project_and_switches_to_riser(tmp_path):
     project = save_session(Session(design, path=tmp_path / 'demo.dmps'))
     # A nested update_idletasks() loop prevents even Tk's timeout callback
     # from firing. Bound this regression at the process level and dump the
-    # actual Python stack instead of hanging the whole suite.
+    # actual Python stack instead of hanging the whole suite. The bound is
+    # generous because a real hang never ends, while a slow CI Mac can take
+    # well over 8 s just to show its first window.
     script = textwrap.dedent('''
         import faulthandler, os, sys
         from pathlib import Path
@@ -31,7 +33,7 @@ def test_full_app_opens_seven_rsp_project_and_switches_to_riser(tmp_path):
         app.load_prefs = lambda: {}
         app.list_recent_sessions = lambda **kw: []
         app.App._check_for_updates = lambda *a, **kw: None
-        faulthandler.dump_traceback_later(8, exit=True)
+        faulthandler.dump_traceback_later(60, exit=True)
         application = app.App()
         errors = []
         application.root.report_callback_exception = lambda *args: errors.append(args)
@@ -51,7 +53,7 @@ def test_full_app_opens_seven_rsp_project_and_switches_to_riser(tmp_path):
         os._exit(0)
     ''')
     result = subprocess.run([sys.executable, '-c', script, str(project)], cwd=ROOT,
-                            capture_output=True, text=True, timeout=15)
+                            capture_output=True, text=True, timeout=90)
     if ('_tkinter.TclError' in result.stderr
             and ('no display name' in result.stderr or "couldn't connect to display" in result.stderr)):
         pytest.skip('Tk display unavailable')
