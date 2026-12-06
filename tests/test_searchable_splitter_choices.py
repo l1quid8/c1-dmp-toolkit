@@ -171,7 +171,10 @@ def test_open_popup_closes_when_its_scrolling_anchor_moves(root):
     combo = ui_widgets.SearchableComboBox(
         holder, values=["Spare", "RSP-2"], width=200, height=30)
     combo.place(x=10, y=10)
-    root.update_idletasks()
+    # Show the window as the app does: on Windows a withdrawn window's
+    # children keep their old screen position, so a move would go unseen.
+    root.deiconify()
+    root.update()
     combo._show(["Spare", "RSP-2"])
     assert combo._popup is not None
 

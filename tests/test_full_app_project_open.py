@@ -37,11 +37,21 @@ def test_full_app_opens_seven_rsp_project_and_switches_to_riser(tmp_path):
         application = app.App()
         errors = []
         application.root.report_callback_exception = lambda *args: errors.append(args)
+        import time
+        settle_deadline = []
         def check_and_exit():
             # Check from inside the event loop and exit directly. root.quit()
             # is not enough: on Windows, CTk runs an update() before entering
             # mainloop, and a quit requested during it is reset when mainloop
             # starts, so the process would wait forever.
+            # A slow CI machine can take several seconds to map the riser
+            # canvas; keep looking for up to 30 s before judging it.
+            if not settle_deadline:
+                settle_deadline.append(time.monotonic() + 30)
+            if (not application.editor.riser_tab.canvas.winfo_ismapped()
+                    and time.monotonic() < settle_deadline[0]):
+                application.root.after(250, check_and_exit)
+                return
             try:
                 assert not errors, errors
                 assert application.editor.tabs.get() == 'RISER'
