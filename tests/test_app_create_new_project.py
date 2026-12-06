@@ -32,7 +32,8 @@ def background_editor(tmp_path):
     save_session(project, tmp_path / "original.dmps")
     statuses, cancelled_jobs = [], []
     editor = SimpleNamespace(
-        session=project, dirty=True, _recovery_job="pending-snapshot", _save_btn=None,
+        session=project, dirty=True, _recovery_job="pending-snapshot", _recovery_failed=False,
+        _save_btn=None,
         root=SimpleNamespace(after_cancel=cancelled_jobs.append),
         flush_design_refresh=lambda: None,
     )
@@ -42,8 +43,8 @@ def background_editor(tmp_path):
     app.state, app.editor, app.session = "editing", editor, project
     app.root = editor.root
     header = {}
-    app._set_project_title = lambda title, dirty=False, status="": header.update(
-        title=title, dirty=dirty, status=status)
+    app._set_project_title = lambda title, dirty=False, status="", backup_failed=False: \
+        header.update(title=title, dirty=dirty, status=status)
     app._set_toolbar_enabled = lambda enabled: None
     app.test_header = header
 
@@ -700,11 +701,18 @@ def test_modal_cancel_returns_none_without_persistence(application, sessions_fol
 def test_dialog_requires_only_name_and_focuses_error(application):
     dialog = dialog_module().NewProjectDialog(application.root)
     try:
+        entry = dialog.entries["school_name"]
+        asked, real_focus = [], entry.focus_force
+        entry.focus_force = lambda: (asked.append(True), real_focus())[1]
         dialog._create()
         application.root.update()
         assert dialog.window.winfo_exists() and dialog.result is None
         assert dialog.error.cget("text")
-        assert application.root.focus_get() is dialog.entries["school_name"]._entry
+        assert asked, "the name field was never given focus"
+        if sys.platform != "win32":
+            # Windows won't hand keyboard focus to a background process (a CI
+            # runner), so only check where focus actually landed elsewhere.
+            assert application.root.focus_get() is entry._entry
         for name, var in dialog.values.items():
             var.set("  Test School  " if name == "school_name" else "")
         dialog._create()

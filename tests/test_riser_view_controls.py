@@ -5,6 +5,7 @@ import tkinter as tk
 
 import customtkinter as ctk
 import pytest
+from window_fit import skip_unless_window_fits
 
 from test_release_editor_integration import button, descendants
 from test_riser_scene import branched_design
@@ -83,6 +84,7 @@ def test_fullscreen_button_and_escape_preserve_selection(riser_view):
 @pytest.mark.parametrize('width', [832, 860, 1000, 1352])
 def test_toolbar_controls_remain_inside_window_at_supported_widths(riser_view, width):
     root, tab, _, _ = riser_view
+    skip_unless_window_fits(root, width, 700)
     root.geometry(f'{width}x700')
     tab.set_fullscreen(True)  # The longer label must also fit.
     root.update()

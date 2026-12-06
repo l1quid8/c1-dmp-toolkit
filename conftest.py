@@ -8,6 +8,8 @@ Two concerns:
   server refuses the requested geometry). We remember each root's requested
   geometry and re-assert it right after the first pump so widgets lay out at
   the size the test asked for.
+* No real native dialogs: a message box or file picker nobody can click
+  blocks the run until CI's timeout. Fail that test at once instead.
 """
 
 import _tkinter
@@ -99,3 +101,20 @@ def pytest_sessionstart(session):
     importing customtkinter there would change their expectations.
     """
     _install_geometry_workaround()
+    _block_native_dialogs()
+
+
+def _block_native_dialogs():
+    """Turn an un-mocked messagebox/filedialog into an immediate test failure.
+
+    Tests that expect a dialog patch the specific function (for example
+    ``monkeypatch.setattr(app.messagebox, "showerror", ...)``), which never
+    reaches this method."""
+    from tkinter import commondialog
+
+    def _refuse(self, **options):
+        title = {**self.options, **options}.get("title", type(self).__name__)
+        pytest.fail(f"Test opened a real dialog ({title!r}); patch it out.",
+                    pytrace=False)
+
+    commondialog.Dialog.show = _refuse

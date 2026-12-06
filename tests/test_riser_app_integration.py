@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import customtkinter as ctk
 import pytest
+from window_fit import skip_unless_window_fits
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -73,6 +74,8 @@ def test_riser_toolbar_stays_compact_and_initial_sheet_width_fits_canvas():
     except tk.TclError:
         pytest.skip("Tk display is unavailable")
     try:
+        # The checks need the wide toolbar and a canvas over 610 px tall.
+        skip_unless_window_fits(root, 1600, 850, min_height=720)
         root.geometry("1600x850")
         tab = RiserTab(root, Session(design=branched_design()), lambda: None)
         tab.pack(fill="both", expand=True)
@@ -176,6 +179,7 @@ def test_initial_view_keeps_the_drawing_readable_in_a_short_workspace():
     except tk.TclError:
         pytest.skip("Tk display is unavailable")
     try:
+        skip_unless_window_fits(root, 1400, 650)
         root.geometry("1400x650")
         tab = RiserTab(root, Session(design=branched_design()), lambda: None)
         tab.pack(fill="both", expand=True)

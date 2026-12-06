@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sys
+import time
 import tkinter as tk
 from types import SimpleNamespace
 
@@ -79,12 +80,15 @@ def test_searchable_combo_filters_and_commits_a_valid_destination(root):
         command=selected.append,
     )
     combo.pack()
+    # Let the window settle first: the popup closes itself when its anchor
+    # moves, and a slow CI Mac can still be resizing the window here.
+    root.update()
     combo.set("Spare")
     combo._entry.delete(0, "end")
     combo._entry.insert(0, "rsp")
 
     combo._on_key_release(SimpleNamespace(keysym="p"))
-    root.update()
+    root.update_idletasks()
 
     assert combo._popup.get(0, "end") == ("RSP-2", "RSP-12")
     combo._popup.selection_set(0)
@@ -167,13 +171,20 @@ def test_open_popup_closes_when_its_scrolling_anchor_moves(root):
     combo = ui_widgets.SearchableComboBox(
         holder, values=["Spare", "RSP-2"], width=200, height=30)
     combo.place(x=10, y=10)
-    root.update_idletasks()
+    # Show the window as the app does: on Windows a withdrawn window's
+    # children keep their old screen position, so a move would go unseen.
+    root.deiconify()
+    root.update()
     combo._show(["Spare", "RSP-2"])
     assert combo._popup is not None
 
     holder.place_configure(y=100)
-    root.after(100, root.quit)
-    root.mainloop()
+    # The watcher polls every 40 ms; a slow CI machine can miss a fixed
+    # 100 ms window, so give it up to 5 s to notice the move.
+    deadline = time.monotonic() + 5
+    while combo._popup is not None and time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.02)
 
     assert combo._popup is None
 
