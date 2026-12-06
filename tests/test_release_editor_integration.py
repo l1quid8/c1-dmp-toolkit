@@ -10,6 +10,7 @@ from pathlib import Path
 import customtkinter as ctk
 import openpyxl
 import pytest
+from window_fit import skip_unless_window_fits
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -487,6 +488,8 @@ def test_footer_and_seven_tabs_fit_supported_window_sizes(width, height):
             pytest.skip("Tk display unavailable")
         raise
     try:
+        # The test also widens the window to 1400 to check the wide layout.
+        skip_unless_window_fits(root, 1400, height)
         root.geometry(f"{width}x{height}")
         frame = EditorFrame.__new__(EditorFrame)
         ctk.CTkFrame.__init__(frame, root)
