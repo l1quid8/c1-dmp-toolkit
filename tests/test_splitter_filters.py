@@ -112,3 +112,39 @@ def test_filter_keeps_uncommitted_conflict_choice(root):
 
     assert custom.winfo_exists()
     assert custom.get() == "ROOM 42"
+
+
+def test_import_note_banner_renders_next_to_conflicts_and_dismisses(root):
+    from generate_dmp_ws import LocationConflict
+
+    note = ("Drawing labels two splitters 710-LX500-3; the one in RSP 4 "
+            "was renamed 710-LX500-5 — confirm with the designer.")
+    design = mixed_design()
+    design.conflicts = [LocationConflict("RSP", 1, "RSP 1 location",
+                                         [("UNKNOWN", "riser")])]
+    design.import_notes = [note]
+    changed = []
+    tab = SplittersTab(root, Session(design=design), lambda: changed.append(True))
+
+    # Top holds: conflict banner, import-note banner, header row.
+    top_children = tab.top.winfo_children()
+    assert len(top_children) == 3
+    note_banner = top_children[1]
+    labels = [w.cget("text") for w in note_banner.winfo_children()
+              if isinstance(w, ctk.CTkLabel)]
+    assert note in labels
+
+    # Bus filter switches preserve the banner.
+    tab._set_filter("LX")
+    assert note_banner.winfo_exists()
+
+    # Clicking Dismiss removes the note, marks the session dirty, and drops the banner.
+    dismiss_btn = next(
+        w for w in note_banner.winfo_children()
+        if isinstance(w, ctk.CTkButton) and w.cget("text") == "Dismiss"
+    )
+    dismiss_btn.invoke()
+
+    assert design.import_notes == []
+    assert changed == [True]
+    assert len(tab.top.winfo_children()) == 2

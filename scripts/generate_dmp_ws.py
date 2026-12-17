@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import sys
 from copy import copy
 from dataclasses import dataclass, field
@@ -732,6 +733,61 @@ def _ps_relays(zone_nums: list[int], model: str, rsp_num: int) -> dict[int, str]
     }
 
 
+def _splitter_slot_key(device_id: str):
+    """Canonical slot key for counting duplicate riser splitter labels."""
+    from extract_topology import _parse_splitter_slot
+    parsed = _parse_splitter_slot(device_id)
+    if parsed is not None:
+        return parsed[:3]
+    return (device_id or "").strip().upper()
+
+
+def _format_duplicate_splitter_notes(
+    raw_devices: list,
+    devices: list,
+    splitter_on_rsp: dict[str, str],
+    splitters: list[Splitter],
+) -> list[str]:
+    """Turn disambiguated riser splitter IDs into user-facing project notes.
+
+    Called after ``splitter_on_rsp`` and splitter room locations are resolved so
+    each note names the cabinet (e.g. ``RSP 4`` or ``MSP``) or room where the
+    renamed splitter sits.
+    """
+    if not raw_devices or len(raw_devices) != len(devices):
+        return []
+
+    raw_counts = Counter(
+        _splitter_slot_key(d.id)
+        for d in raw_devices
+        if getattr(d, "kind", "") == "SPLITTER"
+    )
+    loc_by_id = {s.id: (s.location or "").strip() for s in splitters}
+    notes: list[str] = []
+    for raw_dev, dev in zip(raw_devices, devices):
+        if getattr(raw_dev, "kind", "") != "SPLITTER" or raw_dev.id == dev.id:
+            continue
+        count = max(2, raw_counts.get(_splitter_slot_key(raw_dev.id), 2))
+        count_word = "two" if count == 2 else str(count)
+        container = splitter_on_rsp.get(dev.id)
+        if container:
+            pretty_container = re.sub(
+                r"^RSP(\d+)$", r"RSP \1", container, flags=re.IGNORECASE,
+            )
+            where = f"the one in {pretty_container}"
+        else:
+            loc = loc_by_id.get(dev.id) or (dev.location or "").strip()
+            if loc and loc.upper() != "TBD":
+                where = f"the one at {loc}"
+            else:
+                where = "a duplicate"
+        notes.append(
+            f"Drawing labels {count_word} splitters {raw_dev.id}; "
+            f"{where} was renamed {dev.id} — confirm with the designer."
+        )
+    return notes
+
+
 def build_dmp_design_from_pdf(
     searchable_pdf: Path,
     design_pdf: Path,
@@ -753,6 +809,7 @@ def build_dmp_design_from_pdf(
     # Extract topology (devices + locations) from the riser-diagram page. Auto-detect
     # the page by finding the one with the most splitter/RSP/keypad device anchors —
     # the page index varies per design (INT-5.0 may be page 6, 7, 10, etc.).
+    raw_devices = []
     devices = []
     riser_edges: list = []
     splitter_on_rsp: dict = {}
@@ -766,10 +823,8 @@ def build_dmp_design_from_pdf(
         spans = extract_spans(design_pdf, page_idx=riser_page)
         spans = merge_multiline_locations(spans)
         spans = merge_horizontal_locations(spans)
-        devices = cluster_devices(spans)
-        devices, dup_splitter_notes = disambiguate_duplicate_splitters(devices)
-        for note in dup_splitter_notes:
-            print(f"  WARNING: {note}")
+        raw_devices = cluster_devices(spans)
+        devices, _dup_notes = disambiguate_duplicate_splitters(raw_devices)
         print(f"  Devices from topology (page {riser_page}): {len(devices)}")
     except Exception as e:
         print(f"  Warning: could not extract topology from page {riser_page}: {e}")
@@ -941,6 +996,14 @@ def build_dmp_design_from_pdf(
                 m = re.search(r"\d+", container_id)
                 if m and int(m.group()) in rsp_loc and rsp_loc[int(m.group())]:
                     s.location = rsp_loc[int(m.group())]
+
+    # Surface duplicate-splitter renames on the project so the editor shows a
+    # banner next to CAD conflicts and saves the note with the session.
+    design.import_notes = _format_duplicate_splitter_notes(
+        raw_devices, devices, splitter_on_rsp, design.splitters,
+    )
+    for note in design.import_notes:
+        print(f"  WARNING: {note}")
 
     # Splitter I/O: prefer the wiring reconstructed from the riser diagram; fall
     # back to the deterministic auto-derive convention when riser extraction

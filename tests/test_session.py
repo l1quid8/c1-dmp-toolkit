@@ -102,6 +102,9 @@ def _populated_design() -> DMPDesign:
             options=[("PLANT MANAGER", "COMBUS LINES table"),
                      ("CLASSROOM 17", "supervisory zones (A/C-loss & battery)")],
         )],
+        import_notes=[
+            "Drawing labels two splitters 710-LX500-3; the one in RSP 4 was renamed 710-LX500-5 — confirm with the designer.",
+        ],
         topology_source="riser",
         master_zones_source="master",
     )
@@ -129,6 +132,7 @@ def test_design_round_trip_equality():
     assert restored.zones == design.zones
     assert restored.master_zones == design.master_zones
     assert restored.conflicts == design.conflicts
+    assert restored.import_notes == design.import_notes
     assert restored.topology_source == design.topology_source
     assert restored.master_zones_source == design.master_zones_source
 
@@ -152,13 +156,23 @@ def test_conflict_options_tuples_restored():
 def test_forward_compat_missing_and_extra_keys():
     d = design_to_dict(_populated_design())
     d.pop("master_zones_source")          # field absent in an older file
+    d.pop("import_notes")                 # field absent in an older file
     d["future_field"] = {"x": 1}          # field added by a newer app
     d["site_info"].pop("address_line2")
     d["site_info"]["future_site_field"] = "y"
     restored = design_from_dict(d)
     assert restored.master_zones_source == ""
+    assert restored.import_notes == []
     assert restored.site_info.address_line2 is None
     assert restored.site_info.school_name == "MAPLEWOOD ELEMENTARY SCHOOL"
+
+
+def test_worksheet_fingerprint_ignores_import_notes():
+    design = _populated_design()
+    before = session_mod.worksheet_fingerprint(design)
+    design.import_notes.clear()
+    after = session_mod.worksheet_fingerprint(design)
+    assert after == before
 
 
 def test_empty_design_round_trip():
@@ -177,6 +191,7 @@ def test_save_load_session(tmp_sessions_dir):
     assert path.parent == tmp_sessions_dir
     loaded = load_session(path)
     assert loaded.design.site_info == s.design.site_info
+    assert loaded.design.import_notes == s.design.import_notes
     assert loaded.source_kind == "pdf"
     assert loaded.source_name == "MAPLEWOOD_DEMO_DESIGN.pdf"
     assert loaded.saved_at is not None

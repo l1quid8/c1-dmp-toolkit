@@ -114,6 +114,7 @@ class DMPDesign:
     zones: list[ZoneInfo] = field(default_factory=list)
     master_zones: list[Zone] = field(default_factory=list)   # NEW: from Master sheet
     conflicts: list = field(default_factory=list)            # unresolved source-data conflicts
+    import_notes: list[str] = field(default_factory=list)    # user-facing PDF import notices (e.g. renamed duplicate splitters)
     topology_source: str = ""                                # "riser" | "auto-derived"
     master_zones_source: str = ""                            # "master" | "point_info"
     dmp_status: str = ""                                     # "DRAFT" | "FINAL" | "" (DMPStatus doc prop)

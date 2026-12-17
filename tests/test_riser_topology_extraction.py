@@ -20,6 +20,7 @@ from extract_topology import Device, TextSpan, reconstruct_edges  # noqa: E402
 from generate_dmp_ws import (  # noqa: E402
     _apply_phase3_topology,
     _auto_derive_splitter_io,
+    _format_duplicate_splitter_notes,
     _phase3_topology_complete,
 )
 from parse_dmp_worksheet import DMPDesign, Keypad, RSP, Splitter  # noqa: E402
@@ -469,3 +470,34 @@ def test_auto_derive_groups_multi_bus_lx_and_chains_deep_buses():
     for num in (2, 3, 4):
         src = kp_by_num[num].source
         assert f"KEYPAD #{num}" in by_id[src].outputs
+
+
+def test_format_duplicate_splitter_notes_names_cabinet_or_room():
+    raw_devices = [
+        _device("SPLITTER", "710-LX500-3", 0, 0),
+        _device("SPLITTER", "710-LX500-3", 100, 0),
+        _device("SPLITTER", "710-KP-1", 0, 50),
+        _device("SPLITTER", "710-KP-1", 100, 50),
+        _device("SPLITTER", "710-KP-1", 200, 50),
+    ]
+    raw_devices[4].location = "ROOM 101"
+    devices, _ = topology.disambiguate_duplicate_splitters(raw_devices)
+    splitters = [
+        Splitter(id=d.id, splitter_type="KP" if "KP" in d.id else "LX",
+                 location=d.location or "TBD")
+        for d in devices
+    ]
+    splitter_on_rsp = {
+        "710-LX500-4": "RSP4",
+        "710-KP-2": "MSP",
+    }
+
+    notes = _format_duplicate_splitter_notes(
+        raw_devices, devices, splitter_on_rsp, splitters,
+    )
+
+    assert notes == [
+        "Drawing labels two splitters 710-LX500-3; the one in RSP 4 was renamed 710-LX500-4 — confirm with the designer.",
+        "Drawing labels 3 splitters 710-KP-1; the one in MSP was renamed 710-KP-2 — confirm with the designer.",
+        "Drawing labels 3 splitters 710-KP-1; the one at ROOM 101 was renamed 710-KP-3 — confirm with the designer.",
+    ]

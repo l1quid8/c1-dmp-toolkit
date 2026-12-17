@@ -154,6 +154,26 @@ def test_unresolved_conflict_errors():
     assert not finalize_ok(issues)
 
 
+# -------- import.note --------
+
+def test_import_note_is_warning_on_splitters_and_clears_when_dismissed():
+    design = _valid_design()
+    note = ("Drawing labels two splitters 710-LX500-3; the one in RSP 4 "
+            "was renamed 710-LX500-5 — confirm with the designer.")
+    design.import_notes.append(note)
+
+    issues = validate_design(design, topology_confirmed=True)
+    matches = [i for i in issues if i.code == "import.note"]
+    assert len(matches) == 1
+    assert matches[0].severity == "warning"
+    assert matches[0].tab == "SPLITTERS"
+    assert matches[0].message == note
+    assert finalize_ok(issues)  # warnings do not block finalizing
+
+    design.import_notes.clear()
+    assert "import.note" not in _codes(validate_design(design, topology_confirmed=True))
+
+
 # -------- topology.unconfirmed --------
 
 @pytest.mark.parametrize("source,severity,phrase", [

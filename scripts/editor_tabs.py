@@ -669,6 +669,12 @@ class SplittersTab(ctk.CTkFrame):
             self._build_conflict_banner(conflict).grid(
                 row=row, column=0, sticky="ew", pady=(0, theme.PAD["sm"]))
             row += 1
+        for note in list(self.session.design.import_notes):
+            if not (note or "").strip():
+                continue
+            self._build_import_note_banner(note).grid(
+                row=row, column=0, sticky="ew", pady=(0, theme.PAD["sm"]))
+            row += 1
         self._build_header_row().grid(row=row, column=0, sticky="ew")
         self._refresh_cards()
         self._rebuild_topology(force=True)
@@ -746,6 +752,32 @@ class SplittersTab(ctk.CTkFrame):
         primary_button(card, "Use this value", resolve,
                        height=theme.HEIGHT["button_md"], width=140).grid(
             row=r + 1, column=0, sticky="w", padx=22, pady=(0, 10))
+        return card
+
+    def _build_import_note_banner(self, note: str) -> ctk.CTkFrame:
+        card = Card(self.top, fg_color=theme.BANNER_BG,
+                    border_color=theme.BANNER_BORDER, corner_radius=9)
+        card.columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            card, text="⚠", text_color=theme.BANNER_TEXT,
+            font=theme.ui_font(theme.SIZE["body"], "bold"),
+        ).grid(row=0, column=0, sticky="nw", padx=(14, theme.PAD["sm"]), pady=10)
+        ctk.CTkLabel(
+            card, text=note, text_color=theme.BANNER_TEXT, anchor="w",
+            justify="left", wraplength=620,
+            font=theme.ui_font(theme.SIZE["chip"], "bold"),
+        ).grid(row=0, column=1, sticky="ew", pady=10)
+
+        def dismiss():
+            if note in self.session.design.import_notes:
+                self.session.design.import_notes.remove(note)
+                self.on_change()
+                self.refresh()
+
+        secondary_button(
+            card, "Dismiss", dismiss,
+            height=theme.HEIGHT["button_sm"], width=86,
+        ).grid(row=0, column=2, sticky="e", padx=(theme.PAD["md"], 14), pady=8)
         return card
 
     # ---- header: review banner + add button ----
