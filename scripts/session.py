@@ -185,6 +185,7 @@ def worksheet_fingerprint(design: DMPDesign) -> str:
     sync_master_zones(snapshot)
     data = design_to_dict(snapshot)
     data.pop("riser_document", None)
+    data.pop("import_notes", None)
     text = json.dumps(data, sort_keys=True)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -365,6 +366,7 @@ def design_from_dict(d: dict) -> DMPDesign:
         zones=[_zone_info_from_dict(x) for x in d.get("zones") or []],
         master_zones=[_zone_from_dict(x) for x in d.get("master_zones") or []],
         conflicts=[_conflict_from_dict(x) for x in d.get("conflicts") or []],
+        import_notes=[str(x) for x in d.get("import_notes") or [] if str(x).strip()],
         topology_source=d.get("topology_source", ""),
         master_zones_source=d.get("master_zones_source", ""),
         dmp_status=d.get("dmp_status", ""),

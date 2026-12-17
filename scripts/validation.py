@@ -163,6 +163,18 @@ def _rule_conflicts(design: DMPDesign, ctx: dict) -> Iterator[Issue]:
         )
 
 
+def _rule_import_notes(design: DMPDesign, ctx: dict) -> Iterator[Issue]:
+    for idx, note in enumerate(design.import_notes):
+        text = (note or "").strip()
+        if not text:
+            continue
+        yield Issue(
+            code="import.note", severity="warning", tab=TAB_SPLITTERS,
+            ref=f"import_note:{idx}",
+            message=text,
+        )
+
+
 def _rule_topology_confirmed(design: DMPDesign, ctx: dict) -> Iterator[Issue]:
     if ctx.get("topology_confirmed"):
         return
@@ -207,6 +219,7 @@ RULES: list[Callable[[DMPDesign, dict], Iterator[Issue]]] = [
     _rule_capacity,
     _rule_keypad_sources,
     _rule_conflicts,
+    _rule_import_notes,
     _rule_topology_confirmed,
 ]
 

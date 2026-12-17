@@ -520,8 +520,34 @@ def backfill_missing_expander_points(
     return merged, len(added)
 
 
-def parse_searchable_pdf(pdf_path: str | Path) -> ParsedDesign:
-    """Top-level: open the OCR'd PDF and return structured records."""
+def _extract_address_from_pdf(pdf_path: Path) -> dict[str, str]:
+    """Scan a PDF's pages (starting with page 1) for a title-block site address."""
+    try:
+        doc = fitz.open(str(pdf_path))
+    except Exception:
+        return {}
+    try:
+        for page in doc:
+            addr = extract_address_from_title_block(page.get_text("text"))
+            if addr:
+                return addr
+    finally:
+        doc.close()
+    return {}
+
+
+def parse_searchable_pdf(
+    pdf_path: str | Path,
+    original_pdf: Optional[str | Path] = None,
+) -> ParsedDesign:
+    """Top-level: open the OCR'd PDF and return structured records.
+
+    When ``original_pdf`` (the pre-OCR vector PDF) is available, title-block
+    address extraction tries it first before falling back to the OCR'd copy:
+    ``ocrmypdf --force-ocr`` rasterizes 90°-rotated CAD title blocks and
+    Tesseract frequently drops vertical street/city lines that PyMuPDF reads
+    cleanly from the original vector text.
+    """
     pdf_path = Path(pdf_path)
     if not pdf_path.exists():
         raise FileNotFoundError(pdf_path)
@@ -545,12 +571,25 @@ def parse_searchable_pdf(pdf_path: str | Path) -> ParsedDesign:
 
     design = ParsedDesign()
     design.school_info = extract_school_info(schedule_text)
-    # The address lives on the title-block page (typically page 1), not the
-    # schedule page. Run a separate extraction there and merge without overwriting
-    # any address fields the schedule-page parser may have already populated.
-    title_text = full_text_per_page.get(0, "")
-    for k, v in extract_address_from_title_block(title_text).items():
-        design.school_info.setdefault(k, v)
+    # The address lives on the title block (typically page 1), not the schedule
+    # page. Prefer the original vector PDF when available so rotated title-block
+    # text survives OCR, then fall back to scanning the searchable PDF's pages.
+    if not (design.school_info.get("address_line1") and design.school_info.get("address_line2")):
+        orig_candidate: Optional[Path] = Path(original_pdf) if original_pdf else None
+        if orig_candidate is None and pdf_path.name.lower().endswith("_searchable.pdf"):
+            sibling = pdf_path.with_name(pdf_path.name[: -len("_searchable.pdf")] + ".pdf")
+            if sibling.exists():
+                orig_candidate = sibling
+        title_addr: dict[str, str] = {}
+        if orig_candidate is not None and orig_candidate.exists() and orig_candidate.resolve() != pdf_path.resolve():
+            title_addr = _extract_address_from_pdf(orig_candidate)
+        if not title_addr:
+            for i in sorted(full_text_per_page):
+                title_addr = extract_address_from_title_block(full_text_per_page[i])
+                if title_addr:
+                    break
+        for k, v in title_addr.items():
+            design.school_info.setdefault(k, v)
 
     # Every large-format sheet in a C1 design repeats its own copy of the
     # title block, and the loc-code number isn't always on the schedule page

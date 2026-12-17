@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
@@ -294,6 +294,101 @@ def cluster_devices(spans: list[TextSpan], close_threshold: float = 50.0, far_th
             dev.location_inherited = True
 
     return devices
+
+
+_SPLITTER_LX_RE = re.compile(r"^710[\s\-]?LX(\d{3})[\s\-]?(\d+)$", re.IGNORECASE)
+_SPLITTER_KP_RE = re.compile(r"^710[\s\-]?KP[\s\-]?(\d+)$", re.IGNORECASE)
+
+
+def _parse_splitter_slot(device_id: str) -> Optional[tuple[str, str, int, str]]:
+    """Return (family, bus, slot_number, canonical_prefix) for a splitter ID."""
+    s = (device_id or "").strip()
+    m = _SPLITTER_LX_RE.match(s)
+    if m:
+        bus, num = m.group(1), int(m.group(2))
+        return ("LX", bus, num, f"710-LX{bus}-")
+    m = _SPLITTER_KP_RE.match(s)
+    if m:
+        num = int(m.group(1))
+        return ("KP", "", num, "710-KP-")
+    return None
+
+
+def disambiguate_duplicate_splitters(devices: list[Device]) -> tuple[list[Device], list[str]]:
+    """Assign unique IDs when a CAD riser repeats a splitter label on two symbols.
+
+    Downstream footprint, edge-reconstruction, and worksheet maps key splitters
+    by ``Device.id``. When a drafter copy-pastes e.g. ``710-LX500-3`` onto two
+    different cabinets, keeping both under the same ID causes the second symbol
+    to clobber the first. The first occurrence keeps its printed label; each
+    subsequent duplicate takes the next unused slot number on the same bus so
+    both physical splitters and their wiring survive extraction intact.
+
+    Returns ``(updated_devices, warning_notes)``. Input ``Device`` objects are
+    never mutated in place.
+    """
+    used_slots: dict[tuple[str, str], set[int]] = {}
+    used_raw_ids: set[str] = set()
+    for dev in devices:
+        if dev.kind != "SPLITTER":
+            continue
+        parsed = _parse_splitter_slot(dev.id)
+        if parsed is not None:
+            family, bus, num, _prefix = parsed
+            used_slots.setdefault((family, bus), set()).add(num)
+        used_raw_ids.add((dev.id or "").strip().upper())
+
+    seen_slots: set[tuple[str, str, int]] = set()
+    seen_raw: set[str] = set()
+    out: list[Device] = []
+    notes: list[str] = []
+
+    for dev in devices:
+        if dev.kind != "SPLITTER":
+            out.append(dev)
+            continue
+        parsed = _parse_splitter_slot(dev.id)
+        if parsed is not None:
+            family, bus, num, prefix = parsed
+            slot_key = (family, bus, num)
+            if slot_key not in seen_slots:
+                seen_slots.add(slot_key)
+                out.append(dev)
+                continue
+            pool = used_slots.setdefault((family, bus), set())
+            candidate = num + 1
+            while candidate in pool:
+                candidate += 1
+            pool.add(candidate)
+            seen_slots.add((family, bus, candidate))
+            new_id = f"{prefix}{candidate}"
+            used_raw_ids.add(new_id.upper())
+            out.append(replace(dev, id=new_id))
+            loc = f" at {dev.location}" if dev.location else ""
+            notes.append(
+                f"Duplicate riser splitter ID {dev.id}{loc}; "
+                f"disambiguated to {new_id}"
+            )
+        else:
+            raw_key = (dev.id or "").strip().upper()
+            if raw_key not in seen_raw:
+                seen_raw.add(raw_key)
+                out.append(dev)
+                continue
+            suffix = 2
+            while f"{raw_key}-{suffix}" in used_raw_ids:
+                suffix += 1
+            new_id = f"{dev.id}-{suffix}"
+            used_raw_ids.add(new_id.upper())
+            seen_raw.add(new_id.upper())
+            out.append(replace(dev, id=new_id))
+            loc = f" at {dev.location}" if dev.location else ""
+            notes.append(
+                f"Duplicate riser splitter ID {dev.id}{loc}; "
+                f"disambiguated to {new_id}"
+            )
+
+    return out, notes
 
 
 # -------- Phase 3: vector-line edge detection --------
@@ -725,14 +820,25 @@ def compute_device_footprints(devices: list[Device], segments: list,
             # box left and down (and keep it under the ~150pt keypad spacing).
             footprints[d.id] = (cx - 110, cy - 30, cx + 40, cy + 100)
 
-    # splitters whose anchor sits inside an RSP rectangle are drawn on that RSP
+    # Splitters whose anchor sits inside an RSP or MSP rectangle belong to that
+    # cabinet's room. Prefer an RSP when both share the same box (its COMBUS
+    # entry carries the full building/floor/room string).
     splitter_on_rsp: dict[str, str] = {}
     for d in devices:
         if d.kind != "SPLITTER" or d.id not in rect_of:
             continue
-        for r in devices:
-            if r.kind == "RSP" and rect_of.get(r.id) == rect_of[d.id]:
-                splitter_on_rsp[d.id] = r.id
+        box = rect_of[d.id]
+        owner = next(
+            (r.id for r in devices if r.kind == "RSP" and rect_of.get(r.id) == box),
+            None,
+        )
+        if owner is None:
+            owner = next(
+                (r.id for r in devices if r.kind == "MSP" and rect_of.get(r.id) == box),
+                None,
+            )
+        if owner is not None:
+            splitter_on_rsp[d.id] = owner
     return footprints, splitter_on_rsp
 
 
@@ -815,6 +921,17 @@ def _bus_family(device: Device) -> Optional[str]:
         if "LX" in device_id:
             return "LX"
     return None
+
+
+def _point_in_box(x: float, y: float, box: tuple[float, float, float, float],
+                  margin: float = 6.0) -> bool:
+    return (box[0] - margin <= x <= box[2] + margin
+            and box[1] - margin <= y <= box[3] + margin)
+
+
+def _keypad_number(device_id: str) -> Optional[int]:
+    m = re.search(r"\d+", device_id or "")
+    return int(m.group()) if m else None
 
 
 def reconstruct_edges(segments: list, devices: list[Device], spans: list[TextSpan],
@@ -912,6 +1029,51 @@ def reconstruct_edges(segments: list, devices: list[Device], spans: list[TextSpa
             if wdist(feed, s) < INF:
                 raw_edges.append((feed, s))
 
+    # Co-located keypads inside an RSP (or MSP) cabinet often have no separate
+    # internal wire drawn to the cabinet's KP splitter. When no wire edge
+    # matched a non-service keypad, connect it to the KP splitter sharing its
+    # enclosing cabinet box.
+    container_devices = [
+        d for d in devices
+        if d.kind in ("RSP", "MSP") and d.id in footprints
+    ]
+    kp_splitters = [
+        d for d in devices
+        if d.kind == "SPLITTER" and _bus_family(d) == "KP"
+    ]
+    for kp in devices:
+        if kp.kind != "KEYPAD" or kp.id in leaf_candidates:
+            continue
+        if _keypad_number(kp.id) == 1:
+            continue  # Keypad 1 is the MSP service keypad, never on a KP splitter
+        matching_boxes = [
+            c for c in container_devices
+            if _point_in_box(kp.anchor.cx, kp.anchor.cy, footprints[c.id])
+        ]
+        if not matching_boxes:
+            continue
+        matching_boxes.sort(key=lambda c: (
+            0 if c.kind == "RSP" else 1,
+            (footprints[c.id][2] - footprints[c.id][0])
+            * (footprints[c.id][3] - footprints[c.id][1]),
+        ))
+        for container in matching_boxes:
+            box = footprints[container.id]
+            co_splitters = [
+                s for s in kp_splitters
+                if _point_in_box(s.anchor.cx, s.anchor.cy, box)
+            ]
+            if co_splitters:
+                best_kp = min(
+                    co_splitters,
+                    key=lambda s: kp.anchor.distance_to(s.anchor),
+                )
+                leaf_candidates[kp.id] = (
+                    kp.anchor.distance_to(best_kp.anchor),
+                    best_kp.id,
+                )
+                break
+
     raw_edges.extend((src, leaf) for leaf, (_distance, src)
                      in leaf_candidates.items())
 
@@ -946,6 +1108,7 @@ def extract_full_topology(pdf_path: Path, page_idx: int = 10) -> tuple[list[Devi
     spans = extract_spans(pdf_path, page_idx)
     spans = merge_multiline_locations(spans)
     devices = cluster_devices(spans)
+    devices, _ = disambiguate_duplicate_splitters(devices)
 
     try:
         segments = extract_line_segments(pdf_path, page_idx)
@@ -984,6 +1147,7 @@ if __name__ == "__main__":
         print(f"  {k}: {v}")
 
     devices = cluster_devices(spans)
+    devices, _ = disambiguate_duplicate_splitters(devices)
     print(f"\n=== {len(devices)} devices identified ===")
     for d in devices:
         loc = d.location or "?"

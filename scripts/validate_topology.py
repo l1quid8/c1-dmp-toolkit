@@ -20,8 +20,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 
 from extract_topology import (extract_spans, merge_multiline_locations,
-    cluster_devices, extract_line_segments, compute_device_footprints,
-    reconstruct_edges)
+    cluster_devices, disambiguate_duplicate_splitters, extract_line_segments,
+    compute_device_footprints, reconstruct_edges)
 from generate_dmp_ws import _detect_riser_page
 
 def _norm(s: str) -> str:
@@ -39,6 +39,7 @@ def extract(pdf: str, page: int | None = None):
         page = _detect_riser_page(pdf_p)
     spans = merge_multiline_locations(extract_spans(pdf_p, page))
     devices = cluster_devices(spans)
+    devices, _ = disambiguate_duplicate_splitters(devices)
     segs = extract_line_segments(pdf_p, page)
     footprints, son = compute_device_footprints(devices, segs, pdf_p, page)
     edges = reconstruct_edges(segs, devices, spans, footprints=footprints)
