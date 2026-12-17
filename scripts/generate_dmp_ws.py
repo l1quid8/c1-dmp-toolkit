@@ -1543,10 +1543,7 @@ def write_dmp_xlsx(design: DMPDesign, template_path: Path, output_path: Path,
         master_styles = [copy(master.cell(last_template_row, col)._style) for col in (1, 2)]
         for znum in missing_zones:
             row = master.max_row + 1
-            for col, style in enumerate(master_styles, 1):
-                master.cell(row, col)._style = copy(style)
             master.cell(row, 1, f"Z{znum}")
-            master.row_dimensions[row].height = master.row_dimensions[last_template_row].height
             zone_to_row[znum] = row
         if missing_zones:
             for table in master.tables.values():
@@ -1554,6 +1551,17 @@ def write_dmp_xlsx(design: DMPDesign, template_path: Path, output_path: Path,
                     table.ref = f"A1:B{master.max_row}"
                     if table.autoFilter is not None:
                         table.autoFilter.ref = table.ref
+
+        # Normalize every Master data row (A2:B{max_row}) to the template's
+        # canonical clean row style (Arial 10pt, centered, no hardcoded fill or
+        # borders) and clear per-row height overrides (rows 18-31 in the blank
+        # template carry stray Calibri 11pt, #EBF1DE fills, #C4D79B borders,
+        # and ht=15 overrides that clash with TableStyleMedium7 banding).
+        for row in range(2, master.max_row + 1):
+            for col, style in enumerate(master_styles, 1):
+                master.cell(row, col)._style = copy(style)
+            if row in master.row_dimensions:
+                master.row_dimensions[row].height = None
 
         # Map each zone to its RSP and position-within-RSP. Within an RSP's 16-zone block,
         # the second-to-last zone is the A/C-loss supervisory and the last is BATT.
@@ -2013,13 +2021,88 @@ def _restore_template_files(template_path: Path, output_path: Path, file_paths: 
     shutil.move(tmp_path, output_path)
 
 
+def _consolidate_master_column_b_cf(cf_blocks: list[str]) -> list[str]:
+    """Merge fragmented Column B `containsText` conditional formatting blocks into one
+    contiguous `B2:B{max_end}` block so no data rows (e.g. B18:B31, B56) fall into gaps.
+
+    Non-Column-B blocks (such as Column A's 16-zone supervisory cadence rules) are
+    preserved untouched in their original order.
+    """
+    import re
+
+    sqref_re = re.compile(r'sqref="([^"]+)"')
+    col_b_range_re = re.compile(r"^B(\d+)(?::B(\d+))?$")
+    rule_re = re.compile(r"<cfRule\b[^>]*>.*?</cfRule>", re.DOTALL)
+    attr_re = {
+        "type": re.compile(r'\btype="([^"]*)"'),
+        "operator": re.compile(r'\boperator="([^"]*)"'),
+        "text": re.compile(r'\btext="([^"]*)"'),
+        "priority": re.compile(r'\bpriority="(\d+)"'),
+    }
+
+    result: list[str] = []
+    col_b_insert_idx: int | None = None
+    max_end_row = 0
+    # key -> (priority, normalized_rule_xml)
+    best_rules: dict[tuple[str, str, str], tuple[int, str]] = {}
+
+    for block in cf_blocks:
+        sqref_m = sqref_re.search(block)
+        range_m = col_b_range_re.match(sqref_m.group(1)) if sqref_m else None
+        rules = rule_re.findall(block)
+        if not range_m or not rules or not all(
+            (m := attr_re["type"].search(r)) and m.group(1) == "containsText"
+            for r in rules
+        ):
+            result.append(block)
+            continue
+
+        start_row = int(range_m.group(1))
+        end_row = int(range_m.group(2) or start_row)
+        max_end_row = max(max_end_row, end_row)
+        if col_b_insert_idx is None:
+            col_b_insert_idx = len(result)
+
+        for rule_xml in rules:
+            op_m = attr_re["operator"].search(rule_xml)
+            text_m = attr_re["text"].search(rule_xml)
+            prio_m = attr_re["priority"].search(rule_xml)
+            key = (
+                "containsText",
+                op_m.group(1) if op_m else "",
+                text_m.group(1) if text_m else "",
+            )
+            priority = int(prio_m.group(1)) if prio_m else 999999
+            # Rebase the relative formula reference from this block's anchor row to B2.
+            rebased_rule = re.sub(
+                r"(<formula>.*?</formula>)",
+                lambda fm: re.sub(rf"\bB{start_row}\b", "B2", fm.group(1)),
+                rule_xml,
+                flags=re.DOTALL,
+            )
+            prev = best_rules.get(key)
+            if prev is None or priority < prev[0]:
+                best_rules[key] = (priority, rebased_rule)
+
+    if col_b_insert_idx is not None and best_rules:
+        ordered_rules = [xml for _, xml in sorted(best_rules.values(), key=lambda item: item[0])]
+        consolidated = (
+            f'<conditionalFormatting sqref="B2:B{max(max_end_row, 2)}">'
+            + "".join(ordered_rules)
+            + "</conditionalFormatting>"
+        )
+        result.insert(col_b_insert_idx, consolidated)
+
+    return result
+
+
 def _restore_conditional_formatting(template_path: Path, output_path: Path) -> None:
-    """Copy <conditionalFormatting> blocks from template's Master sheet into the saved output.
+    """Copy <conditionalFormatting> blocks from template's Master sheet into the saved output,
+    consolidating fragmented Column B supervisory rules into one contiguous range.
 
     openpyxl's save process reassigns every cfRule's dxfId to 0 even though the dxfs
-    collection in styles.xml is preserved. The cell positions on the Master sheet don't
-    move between template and output, so a literal substitution restores the rules
-    intact without disturbing anything else.
+    collection in styles.xml is preserved. Restoring the template's blocks keeps every
+    dxfId intact while repairing the template's B18:B31 and B56 coverage gaps.
     """
     import re
     import shutil
@@ -2053,6 +2136,7 @@ def _restore_conditional_formatting(template_path: Path, output_path: Path) -> N
     original_cf_blocks = cf_pattern.findall(tpl_sheet_xml)
     if not original_cf_blocks:
         return
+    restored_cf_blocks = _consolidate_master_column_b_cf(original_cf_blocks)
 
     # Replace all openpyxl-mangled <conditionalFormatting> blocks with the originals.
     # Splice them in at the location of the first existing block (preserves ordering
@@ -2064,7 +2148,7 @@ def _restore_conditional_formatting(template_path: Path, output_path: Path) -> N
     end_at = matches[-1].end()
     new_xml = (
         out_sheet_xml[:insert_at]
-        + "".join(original_cf_blocks)
+        + "".join(restored_cf_blocks)
         + out_sheet_xml[end_at:]
     )
 
