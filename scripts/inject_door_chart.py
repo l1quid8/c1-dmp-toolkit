@@ -96,13 +96,26 @@ def _build_chart_blocks(dmp_design: DMPDesign) -> tuple[list[_ChartBlock], list[
     rendered as an empty block.
 
     Returns (blocks, warnings). Zones with no Master row (outside Z500–Z999) are left
-    off the chart with a warning rather than written as `Master!A0`.
+    off the chart with a warning rather than written as `Master!A0` — whether the Master
+    sheet describes them or an RSP merely owns them.
     """
     rsps = sorted(dmp_design.rsps, key=lambda r: r.number)
     rsp_by_num = {r.number: r for r in rsps}
     by_num = {z.number: z for z in dmp_design.master_zones}
 
     warnings: list[str] = []
+
+    # Zones with no Master row (outside Z500–Z999) are left off the chart rather than
+    # written as `Master!A0`. Collect them from the Master descriptions and from the
+    # RSP point ranges alike: an RSP that owns Z1000 drops it either way, and the
+    # legacy no-Master path filters them out of its blocks too.
+    out_of_range = sorted(
+        {n for n in by_num if not zone_to_master_row(n)}
+        | {n for rsp in rsps for n in rsp.zones if not zone_to_master_row(n)})
+    if out_of_range:
+        warnings.append(
+            "Zones outside Z500–Z999 have no Master row and are left off the chart: "
+            f"{_format_zone_list(out_of_range)}.")
 
     if not dmp_design.master_zones:
         # Legacy synthetic callers with no Master descriptions: keep RSP ranges.
@@ -122,7 +135,6 @@ def _build_chart_blocks(dmp_design: DMPDesign) -> tuple[list[_ChartBlock], list[
     for rsp in rsps:
         owned.update(rsp.zones)
 
-    dropped_out_of_range: list[int] = []
     blocks: list[_ChartBlock] = []
     for rsp in rsps:
         zs = [n for n in sorted(rsp.zones)
@@ -140,8 +152,7 @@ def _build_chart_blocks(dmp_design: DMPDesign) -> tuple[list[_ChartBlock], list[
         if n in owned:
             continue
         if not zone_to_master_row(n):
-            dropped_out_of_range.append(n)
-            continue
+            continue  # already warned as out of range above
         z = by_num[n]
         if (z.is_ps_ac or z.is_ps_batt) and z.rsp_number not in rsp_by_num:
             continue  # PS placeholder rows for a module that does not exist
@@ -181,11 +192,6 @@ def _build_chart_blocks(dmp_design: DMPDesign) -> tuple[list[_ChartBlock], list[
             blocks.insert(j, block)
         else:
             blocks.append(block)
-
-    if dropped_out_of_range:
-        warnings.append(
-            f"Zones outside Z500–Z999 have no Master row and are left off the chart: "
-            f"{_format_zone_list(dropped_out_of_range)}.")
 
     # Slot caps: Terminal Cans and RSPs both draw every block, so the smaller template
     # decides; Power Supplies draws the blocks that carry a PS pair.

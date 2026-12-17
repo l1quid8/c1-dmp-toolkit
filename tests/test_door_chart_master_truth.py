@@ -172,6 +172,39 @@ def test_out_of_range_zone_is_warned_not_written_as_row_zero(tmp_path):
         wb.close()
 
 
+def test_out_of_range_zone_owned_by_an_rsp_is_warned(tmp_path):
+    """An RSP that owns a zone above Z999 drops it from its own block, so the warning
+    must be built from the RSP ranges as well as the Master descriptions."""
+    design = DMPDesign()
+    design.site_info.school_name = "EDGE ADDRESS SCHOOL"
+    design.rsps.append(RSP(number=1, location="BUILDING 1", zones=[501, 1000]))
+    design.master_zones.append(Zone(501, "ROOM 501", 1))
+    design.master_zones.append(Zone(1000, "BEYOND THE MAP", 1))
+    out = tmp_path / "owned-out-of-range-chart.xlsx"
+    warnings = inject(DOOR_CHART_TEMPLATE, design, out)
+    assert any("Z1000" in w for w in warnings)
+    wb = openpyxl.load_workbook(out)
+    try:
+        refs = _rsp_tab_zone_refs(wb["RSPs"])
+        assert zone_to_master_row(501) in refs
+        for row in wb["RSPs"].iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    assert not re.search(r"Master![A-Z]+0\b", cell.value)
+    finally:
+        wb.close()
+
+
+def test_out_of_range_zone_is_warned_without_any_master_rows(tmp_path):
+    """The legacy no-Master path filters out-of-range zones too; it must warn as well."""
+    design = DMPDesign()
+    design.site_info.school_name = "LEGACY SCHOOL"
+    design.rsps.append(RSP(number=1, location="BUILDING 1", zones=[501, 502, 1000]))
+    out = tmp_path / "legacy-out-of-range-chart.xlsx"
+    warnings = inject(DOOR_CHART_TEMPLATE, design, out)
+    assert any("Z1000" in w for w in warnings)
+
+
 def test_block_slot_overflow_is_warned(tmp_path):
     design = DMPDesign()
     for number in range(1, 29):  # one described zone each -> 28 blocks
