@@ -80,7 +80,13 @@ class _ChartBlock:
     ps_batt_zone: Optional[int] = None
 
 
-def _build_chart_blocks(dmp_design: DMPDesign) -> list[_ChartBlock]:
+def _format_zone_list(zones: list[int], limit: int = 12) -> str:
+    """'Z601, Z602, … (+5 more)' for warning text."""
+    shown = ", ".join(f"Z{n}" for n in zones[:limit])
+    return shown + (f" (+{len(zones) - limit} more)" if len(zones) > limit else "")
+
+
+def _build_chart_blocks(dmp_design: DMPDesign) -> tuple[list[_ChartBlock], list[str]]:
     """Derive the presentation block list with the Master sheet as truth.
 
     Each RSP block shows the zone rows the Master sheet actually describes for that
@@ -88,32 +94,39 @@ def _build_chart_blocks(dmp_design: DMPDesign) -> list[_ChartBlock]:
     extra blocks (grouped by nominal 16-zone band) inserted after the RSP they
     continue. An RSP whose Master range is entirely blank is omitted rather than
     rendered as an empty block.
+
+    Returns (blocks, warnings). Zones with no Master row (outside Z500–Z999) are left
+    off the chart with a warning rather than written as `Master!A0`.
     """
     rsps = sorted(dmp_design.rsps, key=lambda r: r.number)
     rsp_by_num = {r.number: r for r in rsps}
     by_num = {z.number: z for z in dmp_design.master_zones}
 
+    warnings: list[str] = []
+
     if not dmp_design.master_zones:
         # Legacy synthetic callers with no Master descriptions: keep RSP ranges.
         out: list[_ChartBlock] = []
         for rsp in rsps:
-            if not rsp.zones:
+            zs = sorted(n for n in rsp.zones if zone_to_master_row(n))
+            if not zs:
                 continue
-            zs = sorted(rsp.zones)
             ac = zs[-2] if len(zs) >= 2 else None
             batt = zs[-1] if len(zs) >= 2 else None
             out.append(_ChartBlock(zones=zs, rsp_number=rsp.number,
                                    location=rsp.location, ps_ac_zone=ac,
                                    ps_batt_zone=batt))
-        return out
+        return out, warnings
 
     owned: set[int] = set()
     for rsp in rsps:
         owned.update(rsp.zones)
 
+    dropped_out_of_range: list[int] = []
     blocks: list[_ChartBlock] = []
     for rsp in rsps:
-        zs = [n for n in sorted(rsp.zones) if n in by_num]
+        zs = [n for n in sorted(rsp.zones)
+              if n in by_num and zone_to_master_row(n)]
         if not zs:
             continue
         ac = next((n for n in zs if by_num[n].is_ps_ac), None)
@@ -126,6 +139,9 @@ def _build_chart_blocks(dmp_design: DMPDesign) -> list[_ChartBlock]:
     for n in sorted(by_num):
         if n in owned:
             continue
+        if not zone_to_master_row(n):
+            dropped_out_of_range.append(n)
+            continue
         z = by_num[n]
         if (z.is_ps_ac or z.is_ps_batt) and z.rsp_number not in rsp_by_num:
             continue  # PS placeholder rows for a module that does not exist
@@ -137,7 +153,11 @@ def _build_chart_blocks(dmp_design: DMPDesign) -> list[_ChartBlock]:
         bands.setdefault(band, []).append(n)
 
     for _band, nums in sorted(bands.items()):
+        # The span is the nominal band, but never the zones another RSP already owns:
+        # a described zone in an unused gap must not drag the block across the next
+        # panel's range and print those rows twice.
         lo, hi = min(nums), max(nums)
+        span = [n for n in range(lo, hi + 1) if n not in owned]
         ac = next((n for n in nums if by_num[n].is_ps_ac), None)
         batt = next((n for n in nums if by_num[n].is_ps_batt), None)
         ps_rsp_num = next((by_num[n].rsp_number for n in nums
@@ -147,7 +167,7 @@ def _build_chart_blocks(dmp_design: DMPDesign) -> list[_ChartBlock]:
         if attr is None:
             preceding = [r for r in rsps if r.zones and max(r.zones) < lo]
             attr = max(preceding, key=lambda r: max(r.zones)) if preceding else None
-        block = _ChartBlock(zones=list(range(lo, hi + 1)),
+        block = _ChartBlock(zones=span,
                             rsp_number=attr.number if attr else None,
                             location=attr.location if attr else None,
                             is_extra=True, ps_ac_zone=ac, ps_batt_zone=batt)
@@ -161,7 +181,23 @@ def _build_chart_blocks(dmp_design: DMPDesign) -> list[_ChartBlock]:
             blocks.insert(j, block)
         else:
             blocks.append(block)
-    return blocks
+
+    if dropped_out_of_range:
+        warnings.append(
+            f"Zones outside Z500–Z999 have no Master row and are left off the chart: "
+            f"{_format_zone_list(dropped_out_of_range)}.")
+
+    # Slot caps: Terminal Cans and RSPs both draw every block, so the smaller template
+    # decides; Power Supplies draws the blocks that carry a PS pair.
+    n_ps_blocks = sum(1 for b in blocks
+                      if b.ps_ac_zone is not None and b.ps_batt_zone is not None)
+    for label, held, cap in (("blocks", len(blocks), min(_MAX_TC_CHARTS, _MAX_RSP_CHARTS)),
+                             ("power-supply rows", n_ps_blocks, _MAX_PS_CHARTS)):
+        if held > cap:
+            warnings.append(
+                f"{held} chart {label} but the door chart template holds {cap} — the "
+                f"last {held - cap} are dropped. Split the job or trim the Master sheet.")
+    return blocks, warnings
 
 
 # -------- surgical presentation edits --------
@@ -478,6 +514,11 @@ _SHEET_LAYOUT = {
     "xl/worksheets/sheet6.xml": (12, 10),  # LX-KP-710s
 }
 _N_GROUPS = 15
+# Chart slots the template actually pre-draws per presentation tab (Terminal Cans and
+# RSPs each draw one block per slot, so the smaller of the two caps a job).
+_MAX_TC_CHARTS = 30
+_MAX_RSP_CHARTS = 27
+_MAX_PS_CHARTS = 15
 
 # Each block group is one row of two side-by-side charts. Terminal Cans print one
 # column at a time, two rows per page; the other presentation tabs print both
@@ -857,13 +898,16 @@ def _populate_splitter_topology(master, dmp_design: DMPDesign) -> tuple[list[int
     return filled_rows, n_cells
 
 
-def inject(template_path: Path, dmp_design: DMPDesign, output_path: Path) -> None:
+def inject(template_path: Path, dmp_design: DMPDesign, output_path: Path) -> list[str]:
     """Loads template, populates from DMPDesign, saves to output_path.
 
     Args:
         template_path: Path to the blank door chart template (will be copied, not modified).
         dmp_design:    DMPDesign from parse_dmp_worksheet.
         output_path:   Where to write the populated workbook.
+
+    Returns the import warnings (zones left off the chart, block slot overflow) so the
+    caller can show them; they never block generation.
     """
     # Defensive: never write to the template file
     template_path = Path(template_path).resolve()
@@ -904,7 +948,7 @@ def inject(template_path: Path, dmp_design: DMPDesign, output_path: Path) -> Non
     # Master is the truth for zone content: every block's rows come from the Master
     # descriptions, and described zones outside the worksheet's module ranges become
     # extra blocks. PS placeholder rows for modules that don't exist are still skipped.
-    blocks = _build_chart_blocks(dmp_design)
+    blocks, warnings = _build_chart_blocks(dmp_design)
     master_by_num = {z.number: z for z in dmp_design.master_zones}
     displayed_zones = {n for block in blocks for n in block.zones}
     extra_ps_zones = {
@@ -1148,10 +1192,13 @@ def inject(template_path: Path, dmp_design: DMPDesign, output_path: Path) -> Non
         if openpyxl_tmp_path.exists():
             openpyxl_tmp_path.unlink()
 
+    for warning in warnings:
+        print(f"  WARNING: {warning}")
     print(f"Injected: {n_rooms} rooms, {n_spares} spares, {n_ps} PS supervisory rows")
     print(f"  XR-550 CONFIG: {n_xr550_cells} cells populated")
     print(f"  SPLITTER TOPOLOGY: {n_splitters} splitters ({n_splitter_cells} cells populated)")
     print(f"Output: {output_path}")
+    return warnings
 
 
 # -------- CLI --------

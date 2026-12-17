@@ -118,3 +118,66 @@ def test_extra_block_follows_rsp4_and_empty_rsp8_is_omitted(tmp_path):
         assert ps["E31"].value == f"=Master!C{zone_to_master_row(615)}"
     finally:
         wb.close()
+
+
+def _rsp_tab_zone_refs(ws):
+    """Every zone number the RSPs tab references, in presentation order."""
+    refs = []
+    for row in ws.iter_rows():
+        for cell in row:
+            if cell.data_type == "f" and re.fullmatch(r"=Master!A\d+", cell.value or ""):
+                refs.append(int(cell.value[len("=Master!A"):]))
+    return refs
+
+
+def test_extra_block_does_not_overlap_the_next_rsp(tmp_path):
+    """A described zone in an unused gap must not drag the extra block across the next
+    panel's range and print those rows twice."""
+    design = DMPDesign()
+    for number, zones in ((4, range(549, 565)), (5, range(601, 605))):
+        design.rsps.append(RSP(number=number, location=f"BUILDING {number}",
+                               zones=list(zones)))
+    for n in list(range(549, 565)) + list(range(601, 605)):
+        design.master_zones.append(Zone(n, f"ROOM {n}", None))
+    design.master_zones.append(Zone(597, "GAP ROOM", None))
+    design.master_zones.append(Zone(605, "AFTER ROOM", None))
+
+    out = tmp_path / "overlap-chart.xlsx"
+    inject(DOOR_CHART_TEMPLATE, design, out)
+    wb = openpyxl.load_workbook(out)
+    try:
+        refs = _rsp_tab_zone_refs(wb["RSPs"])
+        for n in range(601, 605):
+            assert refs.count(zone_to_master_row(n)) == 1, f"Z{n} printed twice"
+        assert zone_to_master_row(597) in refs
+        assert zone_to_master_row(605) in refs
+        assert len(refs) == len(set(refs))
+    finally:
+        wb.close()
+
+
+def test_out_of_range_zone_is_warned_not_written_as_row_zero(tmp_path):
+    design = _shifted_master_design()
+    design.master_zones.append(Zone(1000, "BEYOND THE MAP", None))
+    out = tmp_path / "out-of-range-chart.xlsx"
+    warnings = inject(DOOR_CHART_TEMPLATE, design, out)
+    assert any("Z1000" in w for w in warnings)
+    wb = openpyxl.load_workbook(out)
+    try:
+        for row in wb["RSPs"].iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    assert not re.search(r"Master![A-Z]+0\b", cell.value)
+    finally:
+        wb.close()
+
+
+def test_block_slot_overflow_is_warned(tmp_path):
+    design = DMPDesign()
+    for number in range(1, 29):  # one described zone each -> 28 blocks
+        zone = 500 + number
+        design.rsps.append(RSP(number=number, location=f"BUILDING {number}", zones=[zone]))
+        design.master_zones.append(Zone(zone, f"ROOM {zone}", number))
+    out = tmp_path / "overflow-chart.xlsx"
+    warnings = inject(DOOR_CHART_TEMPLATE, design, out)
+    assert any("28 chart blocks" in w and "holds 27" in w for w in warnings)
