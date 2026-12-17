@@ -33,8 +33,10 @@ from __future__ import annotations
 import re
 import shutil
 from copy import copy
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import Optional
 from xml.sax.saxutils import escape
 
 import openpyxl
@@ -65,6 +67,101 @@ def rsp_block_anchor(rsp_number: int) -> int:
     """Master row where module `rsp_number`'s presentation block starts (e.g. 1->67,
     2->83, 3->99, 7->167 across the bus jump)."""
     return 67 + (min(zone_block_for(rsp_number)) - 501)
+
+
+@dataclass
+class _ChartBlock:
+    """One presentation block (Terminal Cans / RSPs / Power Supplies)."""
+    zones: list[int]
+    rsp_number: Optional[int] = None
+    location: Optional[str] = None
+    is_extra: bool = False
+    ps_ac_zone: Optional[int] = None
+    ps_batt_zone: Optional[int] = None
+
+
+def _build_chart_blocks(dmp_design: DMPDesign) -> list[_ChartBlock]:
+    """Derive the presentation block list with the Master sheet as truth.
+
+    Each RSP block shows the zone rows the Master sheet actually describes for that
+    RSP's point range. Described Master zones outside every RSP's point range become
+    extra blocks (grouped by nominal 16-zone band) inserted after the RSP they
+    continue. An RSP whose Master range is entirely blank is omitted rather than
+    rendered as an empty block.
+    """
+    rsps = sorted(dmp_design.rsps, key=lambda r: r.number)
+    rsp_by_num = {r.number: r for r in rsps}
+    by_num = {z.number: z for z in dmp_design.master_zones}
+
+    if not dmp_design.master_zones:
+        # Legacy synthetic callers with no Master descriptions: keep RSP ranges.
+        out: list[_ChartBlock] = []
+        for rsp in rsps:
+            if not rsp.zones:
+                continue
+            zs = sorted(rsp.zones)
+            ac = zs[-2] if len(zs) >= 2 else None
+            batt = zs[-1] if len(zs) >= 2 else None
+            out.append(_ChartBlock(zones=zs, rsp_number=rsp.number,
+                                   location=rsp.location, ps_ac_zone=ac,
+                                   ps_batt_zone=batt))
+        return out
+
+    owned: set[int] = set()
+    for rsp in rsps:
+        owned.update(rsp.zones)
+
+    blocks: list[_ChartBlock] = []
+    for rsp in rsps:
+        zs = [n for n in sorted(rsp.zones) if n in by_num]
+        if not zs:
+            continue
+        ac = next((n for n in zs if by_num[n].is_ps_ac), None)
+        batt = next((n for n in zs if by_num[n].is_ps_batt), None)
+        blocks.append(_ChartBlock(zones=zs, rsp_number=rsp.number,
+                                  location=rsp.location, ps_ac_zone=ac,
+                                  ps_batt_zone=batt))
+
+    extra_nums: list[int] = []
+    for n in sorted(by_num):
+        if n in owned:
+            continue
+        z = by_num[n]
+        if (z.is_ps_ac or z.is_ps_batt) and z.rsp_number not in rsp_by_num:
+            continue  # PS placeholder rows for a module that does not exist
+        extra_nums.append(n)
+
+    bands: dict[int, list[int]] = {}
+    for n in extra_nums:
+        band = (n - 501) // 16 if 501 <= n <= 999 else n // 16
+        bands.setdefault(band, []).append(n)
+
+    for _band, nums in sorted(bands.items()):
+        lo, hi = min(nums), max(nums)
+        ac = next((n for n in nums if by_num[n].is_ps_ac), None)
+        batt = next((n for n in nums if by_num[n].is_ps_batt), None)
+        ps_rsp_num = next((by_num[n].rsp_number for n in nums
+                           if (by_num[n].is_ps_ac or by_num[n].is_ps_batt)
+                           and by_num[n].rsp_number in rsp_by_num), None)
+        attr = rsp_by_num.get(ps_rsp_num)
+        if attr is None:
+            preceding = [r for r in rsps if r.zones and max(r.zones) < lo]
+            attr = max(preceding, key=lambda r: max(r.zones)) if preceding else None
+        block = _ChartBlock(zones=list(range(lo, hi + 1)),
+                            rsp_number=attr.number if attr else None,
+                            location=attr.location if attr else None,
+                            is_extra=True, ps_ac_zone=ac, ps_batt_zone=batt)
+        idx = next((i for i, b in enumerate(blocks)
+                    if not b.is_extra and b.rsp_number == block.rsp_number), None) \
+            if block.rsp_number is not None else None
+        if idx is not None:
+            j = idx + 1
+            while j < len(blocks) and blocks[j].is_extra:
+                j += 1
+            blocks.insert(j, block)
+        else:
+            blocks.append(block)
+    return blocks
 
 
 # -------- surgical presentation edits --------
@@ -136,11 +233,22 @@ def _set_cell_inline_text(xml: str, ref: str, text: str) -> str:
     return xml[:m.start()] + cell + xml[m.end():]
 
 
-def _retarget_zone_tab(xml: str, kind: str, dmp_design: DMPDesign) -> str:
-    """Retarget every block in Terminal Cans ('tc') or RSPs ('rsps') to its RSP's real
-    contiguous Master rows; reshape 8-port blocks; blank unused blocks.
+def _set_cell_formula(xml: str, ref: str, formula: str) -> str:
+    """Replace cell REF's formula while preserving its style (drops stale cached value)."""
+    m = _find_cell(xml, ref)
+    if not m:
+        return xml
+    sm = re.search(r'\bs="(\d+)"', m.group(0))
+    style = f' s="{sm.group(1)}"' if sm else ""
+    cell = f'<c r="{ref}"{style}><f>{escape(formula)}</f></c>'
+    return xml[:m.start()] + cell + xml[m.end():]
 
-    RSP blocks stay in visual order. Terminal Can blocks are assigned in print order:
+
+def _retarget_zone_tab(xml: str, kind: str, blocks: list[_ChartBlock]) -> str:
+    """Retarget every block in Terminal Cans ('tc') or RSPs ('rsps') to its block's
+    Master rows; reshape 8-port blocks; blank unused blocks.
+
+    Blocks stay in presentation order. Terminal Can blocks are assigned in print order:
     left/top, left/bottom, right/top, right/bottom. That lets Excel print two larger,
     vertically stacked charts per page without moving the template's cells or drawings.
     Each block's own header formula gives its current anchor — the RSPs tab's template
@@ -154,25 +262,24 @@ def _retarget_zone_tab(xml: str, kind: str, dmp_design: DMPDesign) -> str:
     has_aux = kind == "tc"
 
     # All block headers, in reading order (header cells live in col B (left) / F (right)).
-    blocks = [(int(m.group(2)), m.group(1), int(m.group(3)))
-              for m in re.finditer(
-                  r'<c r="([BF])(\d+)"[^>]*?><f>Master!%s(\d+)</f>' % master_col, xml)]
-    blocks.sort(key=lambda b: (b[0], 0 if b[1] == "B" else 1))
-    rsps = sorted(dmp_design.rsps, key=lambda r: r.number)
+    slots = [(int(m.group(2)), m.group(1), int(m.group(3)))
+             for m in re.finditer(
+                 r'<c r="([BF])(\d+)"[^>]*?><f>Master!%s(\d+)</f>' % master_col, xml)]
+    slots.sort(key=lambda b: (b[0], 0 if b[1] == "B" else 1))
 
-    for physical_slot, (R, col_letter, anchor) in enumerate(blocks):
+    for physical_slot, (R, col_letter, anchor) in enumerate(slots):
         cols = ("B", "C", "D") if col_letter == "B" else ("F", "G", "H")
 
-        rsp_index = physical_slot
+        block_index = physical_slot
         if kind == "tc":
             group, side = divmod(physical_slot, 2)
-            rsp_index = (group // 2) * 4 + (group % 2) + side * 2
+            block_index = (group // 2) * 4 + (group % 2) + side * 2
             # Thirty charts consume every template slot. The final physical row cannot
             # stack its last pair, so use its right slot for chart 30 rather than drop it.
-            if len(rsps) == len(blocks) and physical_slot == len(blocks) - 1:
-                rsp_index = len(rsps) - 1
+            if len(blocks) == len(slots) and physical_slot == len(slots) - 1:
+                block_index = len(blocks) - 1
 
-        if rsp_index >= len(rsps):
+        if block_index >= len(blocks):
             # Unused module slot — blank the summary title (R), data rows and the static
             # AUX/PS footer, leaving an empty table. R+1 is the block's Excel Table HEADER
             # row ("Pin 1/Pin 2/Description" …); blanking it empties a header cell the
@@ -184,12 +291,12 @@ def _retarget_zone_tab(xml: str, kind: str, dmp_design: DMPDesign) -> str:
                     xml = _blank_cell(xml, f"{col}{r}")
             continue
 
-        zs = sorted(rsps[rsp_index].zones)
+        zs = sorted(blocks[block_index].zones)
         n = len(zs)
 
-        # Header row R → the RSP's first zone row; each data position k → the row of that
-        # RSP's k-th zone. Set rows directly (template data refs are unreliable). The header
-        # is a merged cell (formula in col c1) but we sweep all three columns defensively.
+        # Header row R → the block's first zone row; each data position k → the row of that
+        # k-th zone. Set rows directly (template data refs are unreliable). The header is
+        # a merged cell (formula in col c1) but we sweep all three columns defensively.
         for col in cols:
             xml = _set_cell_master_row(xml, f"{col}{R}", zone_to_master_row(zs[0]))
         for k in range(n):
@@ -204,10 +311,13 @@ def _retarget_zone_tab(xml: str, kind: str, dmp_design: DMPDesign) -> str:
                 aux_dst = R + data_off + n
                 for col in cols:
                     xml = _move_cell(xml, f"{col}{R + 18}", f"{col}{aux_dst}")
-            rsp_number = rsps[rsp_index].number
-            for col, text in zip(cols, (
-                    "AUX POWER", f"PS{rsp_number}",
-                    f"POWER FROM POWER SUPPLY {rsp_number}")):
+            rsp_number = blocks[block_index].rsp_number
+            if rsp_number is not None:
+                aux_texts = ("AUX POWER", f"PS{rsp_number}",
+                             f"POWER FROM POWER SUPPLY {rsp_number}")
+            else:
+                aux_texts = ("AUX POWER", "PS", "POWER FROM POWER SUPPLY")
+            for col, text in zip(cols, aux_texts):
                 xml = _set_cell_inline_text(xml, f"{col}{aux_dst}", text)
 
         if n >= 16:
@@ -222,43 +332,36 @@ def _retarget_zone_tab(xml: str, kind: str, dmp_design: DMPDesign) -> str:
     return xml
 
 
-def _retarget_power_supplies(xml: str, dmp_design: DMPDesign) -> str:
-    """The Power Supplies tab reads each module's supervisory pair from the 16-port slot
-    positions =Master!{C,A}{anchor+14} / A{anchor+15}. Retarget those to each RSP's real
-    supervisory rows (the last two of its sorted zones); blank unused modules' cells.
+def _retarget_power_supplies(xml: str, blocks: list[_ChartBlock]) -> str:
+    """Fill the Power Supplies blocks in presentation order from Master's PS rows.
+
+    Each block's title reads Master!C on its A/C trouble row; the two trouble rows
+    read Master!A on the block's A/C loss and battery trouble zones. Blocks whose
+    Master block has no supervisory pair are left blank.
     """
-    rsp_by_num = {r.number: r for r in dmp_design.rsps}
-    remap: dict[str, str] = {}   # original ref -> retargeted ref (real RSPs)
-    blank_refs: set[str] = set()  # refs whose containing cell should be blanked (unused)
-    for M in range(1, 61):
-        anchor = rsp_block_anchor(M)
-        olds = [f"Master!C{anchor + 14}", f"Master!A{anchor + 14}", f"Master!A{anchor + 15}"]
-        rsp = rsp_by_num.get(M)
-        if rsp is None:
-            blank_refs.update(olds)
-            continue
-        zs = sorted(rsp.zones)
-        ac, batt = zone_to_master_row(zs[-2]), zone_to_master_row(zs[-1])
-        remap[olds[0]] = f"Master!C{ac}"
-        remap[olds[1]] = f"Master!A{ac}"
-        remap[olds[2]] = f"Master!A{batt}"
-
-    # Blank unused modules' cells: one O(n) sweep over all cells, collect those that
-    # reference an unused slot, then blank each. (No content-search loop — that backtracks.)
-    if blank_refs:
-        to_blank = [cm.group(1) for cm in
-                    re.finditer(r'<c r="([A-Z]+\d+)"(?:[^>]*?/>|[^>]*?>.*?</c>)', xml, re.S)
-                    if any(b in cm.group(0) for b in blank_refs)]
-        for ref in to_blank:
-            xml = _blank_cell(xml, ref)
-
-    # Retarget real refs in a single pass (callback reads the ORIGINAL ref, so a retargeted
-    # value can never be re-mapped into another block's row).
-    if remap:
-        xml = re.sub(r'Master![AC]\d+(?=\D)',
-                     lambda m: remap.get(m.group(0), m.group(0)), xml)
+    ps_blocks = [b for b in blocks
+                 if b.ps_ac_zone is not None and b.ps_batt_zone is not None]
+    slots = sorted(
+        ((int(m.group(2)), m.group(1)) for m in re.finditer(
+            r'<c r="([BE])(\d+)"[^>]*?><f>Master!C\d+</f>', xml)),
+        key=lambda s: (s[0], 0 if s[1] == "B" else 1),
+    )
+    for k, (T, col) in enumerate(slots):
+        c2 = "C" if col == "B" else "F"
+        if k < len(ps_blocks):
+            b = ps_blocks[k]
+            ac_row = zone_to_master_row(b.ps_ac_zone)
+            batt_row = zone_to_master_row(b.ps_batt_zone)
+            label = f"RSP-{b.rsp_number}" if b.rsp_number is not None else "RSP"
+            if b.is_extra:
+                label += " (continued)"
+            xml = _set_cell_formula(xml, f"{col}{T}", f"Master!C{ac_row}")
+            xml = _set_cell_formula(xml, f"{c2}{T + 2}", f'"{label} "&Master!A{ac_row}')
+            xml = _set_cell_formula(xml, f"{c2}{T + 3}", f'"{label} "&Master!A{batt_row}')
+        else:
+            for ref in (f"{col}{T}", f"{c2}{T + 2}", f"{c2}{T + 3}"):
+                xml = _blank_cell(xml, ref)
     return xml
-
 
 def _consolidate_lx(xml: str, filled_rows: list[int]) -> str:
     """Compact the LX-KP-710s tab. The template pre-wires 30 chart slots to Master
@@ -798,28 +901,33 @@ def inject(template_path: Path, dmp_design: DMPDesign, output_path: Path) -> Non
         for col in ("A", "B", "C", "D"):
             master[f"{col}{r}"] = None
 
-    # Only real zones (those owned by an actual RSP module) get written — the worksheet's
-    # Master can carry PS-N placeholder rows for modules that don't exist.
-    rsp_zone_set = {z for rsp in dmp_design.rsps for z in rsp.zones}
-
-    occupied_zones = rsp_zone_set | {
-        z.number for z in dmp_design.master_zones
-        if not rsp_zone_set or z.number in rsp_zone_set
+    # Master is the truth for zone content: every block's rows come from the Master
+    # descriptions, and described zones outside the worksheet's module ranges become
+    # extra blocks. PS placeholder rows for modules that don't exist are still skipped.
+    blocks = _build_chart_blocks(dmp_design)
+    master_by_num = {z.number: z for z in dmp_design.master_zones}
+    displayed_zones = {n for block in blocks for n in block.zones}
+    extra_ps_zones = {
+        n for block in blocks if block.is_extra for n in block.zones
+        if n in master_by_num
+        and (master_by_num[n].is_ps_ac or master_by_num[n].is_ps_batt)
     }
-    occupied_rows = {zone_to_master_row(z) for z in occupied_zones}
+
+    occupied_rows = {zone_to_master_row(z) for z in displayed_zones}
     for row in sorted(row for row in occupied_rows if row > 562):
         for column in range(1, 5):
             master.cell(row, column)._style = copy(master.cell(562, column)._style)
             master.cell(row, column).value = None
         master.row_dimensions[row].height = master.row_dimensions[562].height
 
-    for z in dmp_design.master_zones:
-        if rsp_zone_set and z.number not in rsp_zone_set:
-            continue
-        row = zone_to_master_row(z.number)
+    for n in sorted(displayed_zones):
+        row = zone_to_master_row(n)
         if row == 0:
             continue
-        master[f"A{row}"] = f"Z{z.number}"      # clean label column
+        master[f"A{row}"] = f"Z{n}"             # clean label column
+        z = master_by_num.get(n)
+        if z is None:
+            continue                            # blank point inside an extra block span
         master[f"B{row}"] = z.description
 
         if z.is_spare:
@@ -829,19 +937,36 @@ def inject(template_path: Path, dmp_design: DMPDesign, output_path: Path) -> Non
             n_ps += 1
             rsp = _find_rsp(dmp_design.rsps, z.rsp_number) if z.rsp_number else None
             if rsp and rsp.location:
-                master[f"C{row}"] = format_ps_supervisory_location(rsp)
+                loc = format_ps_supervisory_location(rsp)
+                if n in extra_ps_zones:
+                    loc += " (continued)"
+                master[f"C{row}"] = loc
             continue
         n_rooms += 1
 
-    # RSP block headers — the Terminal Cans / RSPs tabs read Master!D / Master!C of each
-    # block's first row for the per-block titles. Write them at the RSP's first contiguous
-    # zone row (the retarget step points the header formulas here).
-    for rsp in dmp_design.rsps:
-        if not rsp.location or not rsp.zones:
+    # Block headers — the Terminal Cans / RSPs tabs read Master!D / Master!C of each
+    # block's first row for the per-block titles. Write them at the block's first zone row.
+    for block in blocks:
+        if not block.zones:
             continue
-        r = zone_to_master_row(min(rsp.zones))
-        master[f"C{r}"] = format_rsp_location(rsp)
-        master[f"D{r}"] = format_66_block_location(rsp)
+        r = zone_to_master_row(block.zones[0])
+        if r == 0:
+            continue
+        if block.is_extra:
+            lo, hi = min(block.zones), max(block.zones)
+            if block.rsp_number is not None and block.location:
+                master[f"C{r}"] = (f"{block.location} - Remote Service Panel "
+                                   f"#{block.rsp_number} (continued)")
+                master[f"D{r}"] = (f"{block.location} - Main SecTC 66 Block(s) - "
+                                   f"RSP {block.rsp_number} (continued)")
+            else:
+                master[f"C{r}"] = f"EXTRA ZONES Z{lo}-Z{hi} - Remote Service Panel"
+                master[f"D{r}"] = f"EXTRA ZONES Z{lo}-Z{hi} - Main SecTC 66 Block(s)"
+        elif block.rsp_number is not None and block.location:
+            master[f"C{r}"] = (f"{block.location} - Remote Service Panel "
+                               f"#{block.rsp_number}")
+            master[f"D{r}"] = (f"{block.location} - Main SecTC 66 Block(s) - "
+                               f"RSP {block.rsp_number}")
 
     # 3. XR-550 CONFIG + SPLITTER TOPOLOGY (always populated)
     n_xr550_cells = _populate_xr550_config(master, dmp_design)
@@ -884,9 +1009,9 @@ def inject(template_path: Path, dmp_design: DMPDesign, output_path: Path) -> Non
     # Each presentation sheet is retargeted/consolidated, then its drifted
     # =Header! title references are repaired (see _normalize_header_refs).
     PRESENTATION_REWRITERS = {
-        "xl/worksheets/sheet3.xml": lambda x: _normalize_header_refs(_retarget_zone_tab(x, "tc", dmp_design)),
-        "xl/worksheets/sheet4.xml": lambda x: _normalize_header_refs(_retarget_zone_tab(x, "rsps", dmp_design)),
-        "xl/worksheets/sheet5.xml": lambda x: _normalize_header_refs(_retarget_power_supplies(x, dmp_design)),
+        "xl/worksheets/sheet3.xml": lambda x: _normalize_header_refs(_retarget_zone_tab(x, "tc", blocks)),
+        "xl/worksheets/sheet4.xml": lambda x: _normalize_header_refs(_retarget_zone_tab(x, "rsps", blocks)),
+        "xl/worksheets/sheet5.xml": lambda x: _normalize_header_refs(_retarget_power_supplies(x, blocks)),
         "xl/worksheets/sheet6.xml": lambda x: _normalize_header_refs(_consolidate_lx(x, lx_filled_rows)),
     }
 
@@ -895,12 +1020,16 @@ def inject(template_path: Path, dmp_design: DMPDesign, output_path: Path) -> Non
     # sheet's cutoff. A dropped table must vanish from four places atomically — the zip
     # part, the sheet's rels, its <tablePart> element, and [Content_Types].xml — or
     # Excel flags the file for repair.
+    n_ps_blocks = sum(
+        1 for block in blocks
+        if block.ps_ac_zone is not None and block.ps_batt_zone is not None
+    )
     chart_counts = {
-        # TC blocks fill in print order; RSPs retain visual order. PS charts sit at
-        # their module NUMBER's slot; LX slots were compacted to the filled count.
-        "xl/worksheets/sheet3.xml": len(dmp_design.rsps),
-        "xl/worksheets/sheet4.xml": len(dmp_design.rsps),
-        "xl/worksheets/sheet5.xml": max((r.number for r in dmp_design.rsps), default=0),
+        # TC blocks fill in print order; RSPs retain visual order; PS charts follow
+        # the same block order; LX slots were compacted to the filled count.
+        "xl/worksheets/sheet3.xml": len(blocks),
+        "xl/worksheets/sheet4.xml": len(blocks),
+        "xl/worksheets/sheet5.xml": n_ps_blocks,
         "xl/worksheets/sheet6.xml": n_splitters,
     }
     cutoffs: dict[str, int] = {}                  # sheet part -> last row to keep
