@@ -12,10 +12,13 @@ import sys
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import fitz  # noqa: E402
+
 from parse_zone_schedule import (  # noqa: E402
     extract_address_from_title_block,
     extract_combus_lines,
     extract_zones,
+    parse_searchable_pdf,
 )
 
 
@@ -216,3 +219,67 @@ def test_combus_incomplete_row_cannot_consume_cable_or_next_equipment_row():
         ("KEYPAD", 8, "BUILDING B", "KITCHEN"),
         ("KEYPAD", 9, "BUILDING C", "OFFICE"),
     ]
+
+
+def _write_pdf(path: Path, pages: list[str]) -> Path:
+    doc = fitz.open()
+    for text in pages:
+        page = doc.new_page()
+        page.insert_text((72, 72), text, fontsize=10)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_parse_searchable_pdf_prefers_original_vector_pdf_for_title_block_address(tmp_path):
+    """When OCR drops a rotated title-block address, recover it from the vector PDF."""
+    schedule_page = "\n".join([
+        "SCHOOL NAME: SAMPLE ELEMENTARY",
+        "MOTION DETECTOR ZONE SCHEDULE",
+        "Z501/RSP1",
+        "BUILDING A",
+        "1ST FLR",
+        "MAIN OFFICE",
+        "NEW",
+        "(N)WP240",
+    ])
+    original = _write_pdf(
+        tmp_path / "sample_design.pdf",
+        [
+            "9000 ROCHESTER AVE #150\nRANCHO CUCAMONGA, CA 91730\n"
+            "1234 OAK ST, SUN VALLEY, CA 91352\n",
+            schedule_page,
+        ],
+    )
+    searchable = _write_pdf(
+        tmp_path / "sample_design_searchable.pdf",
+        [
+            "COVER SHEET WITHOUT OCR ADDRESS",
+            schedule_page,
+        ],
+    )
+
+    parsed_explicit = parse_searchable_pdf(searchable, original_pdf=original)
+    assert parsed_explicit.school_info["address_line1"] == "1234 OAK ST"
+    assert parsed_explicit.school_info["address_line2"] == "SUN VALLEY, CA 91352"
+
+    # Standalone callers passing only *_searchable.pdf also pick up the sibling vector PDF.
+    parsed_sibling = parse_searchable_pdf(searchable)
+    assert parsed_sibling.school_info["address_line1"] == "1234 OAK ST"
+    assert parsed_sibling.school_info["address_line2"] == "SUN VALLEY, CA 91352"
+
+
+def test_parse_searchable_pdf_scans_later_pages_when_page_one_lacks_address(tmp_path):
+    pdf = _write_pdf(
+        tmp_path / "single.pdf",
+        [
+            "COVER SHEET ONLY",
+            "5678 PINE AVE, VAN NUYS, CA 91405\n"
+            "SCHOOL NAME: PINE ELEMENTARY\n"
+            "MOTION DETECTOR ZONE SCHEDULE\n",
+        ],
+    )
+
+    parsed = parse_searchable_pdf(pdf)
+    assert parsed.school_info["address_line1"] == "5678 PINE AVE"
+    assert parsed.school_info["address_line2"] == "VAN NUYS, CA 91405"

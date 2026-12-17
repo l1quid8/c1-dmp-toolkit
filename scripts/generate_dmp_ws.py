@@ -34,7 +34,7 @@ import re
 from extract_topology import cluster_devices, extract_spans
 from inject_door_chart import _slugify
 from topology_service import ensure_explicit_topology, project_legacy_topology
-from splitter_order import ordered_splitters
+from splitter_order import lx_bus_number, ordered_splitters
 
 # Phase 3 (vector-line edge detection) is optional — gracefully degrade if it's not in place.
 try:
@@ -380,88 +380,186 @@ def _detect_riser_page(pdf_path: Path) -> int:
     return best_page
 
 
+_KEYPAD_OUTPUT_RE = re.compile(r"KEYPAD\s*#?\s*(\d+)$", re.IGNORECASE)
+
+
+def _sync_keypad_sources_from_splitters(design: DMPDesign) -> None:
+    """Keep each non-service keypad's source aligned with its KP splitter output."""
+    feeds: dict[int, str] = {}
+    for splitter in design.splitters:
+        if splitter.splitter_type != "KP":
+            continue
+        for output in splitter.outputs or []:
+            m = _KEYPAD_OUTPUT_RE.match((output or "").strip())
+            if m:
+                feeds.setdefault(int(m.group(1)), splitter.id)
+    for keypad in design.keypads:
+        if keypad.number == 1:
+            continue
+        parent = feeds.get(keypad.number)
+        if parent and keypad.source != parent:
+            keypad.source = parent
+
+
+def _assign_bus_tree(
+    bus_splitters: list[Splitter],
+    bus_leaves: list[str],
+    *,
+    input_key: str,
+    root_input: str,
+    reserve_root_leaf: bool = True,
+) -> dict[str, list[str]]:
+    """Wire a single bus's splitters into a valid 3-port tree and place leaves.
+
+    Each 710 splitter has 3 outputs. To keep the tree valid even when a bus has
+    4+ splitters, downstream splitters attach breadth-first to the earliest
+    already-attached splitter with a free port (preserving the historical
+    convention for 1-3 splitters where ``bus_splitters[0]`` holds the first
+    leaf plus ``To`` links to ``bus_splitters[1:3]``).
+    """
+    if not bus_splitters:
+        return {}
+
+    root = bus_splitters[0]
+    root.inputs = {input_key: root_input}
+    downstream = bus_splitters[1:]
+
+    links: dict[str, list[str]] = {s.id: [] for s in bus_splitters}
+    leaves: dict[str, list[str]] = {s.id: [] for s in bus_splitters}
+
+    remaining_leaves = list(bus_leaves)
+    if reserve_root_leaf:
+        if remaining_leaves:
+            leaves[root.id].append(remaining_leaves.pop(0))
+    else:
+        direct_children = min(3, len(downstream))
+        kp0_slots = max(0, 3 - direct_children)
+        for _ in range(kp0_slots):
+            if not remaining_leaves:
+                break
+            leaves[root.id].append(remaining_leaves.pop(0))
+
+    attached: list[Splitter] = [root]
+    for child in downstream:
+        parent = next(
+            (p for p in attached if len(leaves[p.id]) + len(links[p.id]) < 3),
+            None,
+        )
+        if parent is None:
+            parent = attached[-1]
+        links[parent.id].append(f"To {child.id}")
+        child.inputs = {input_key: f"From {parent.id}"}
+        attached.append(child)
+
+    if remaining_leaves:
+        targets = downstream if downstream else [root]
+        idx = 0
+        for leaf in remaining_leaves:
+            placed = False
+            for offset in range(len(targets)):
+                cand = targets[(idx + offset) % len(targets)]
+                if len(leaves[cand.id]) + len(links[cand.id]) < 3:
+                    leaves[cand.id].append(leaf)
+                    idx = (idx + offset + 1) % len(targets)
+                    placed = True
+                    break
+            if not placed and len(leaves[root.id]) + len(links[root.id]) < 3:
+                leaves[root.id].append(leaf)
+
+    for s in bus_splitters:
+        outs = leaves[s.id] + links[s.id]
+        while len(outs) < 3:
+            outs.append("Spare")
+        s.outputs = outs[:3]
+
+    return leaves
+
+
 def _auto_derive_splitter_io(design) -> None:
     """Populate splitter inputs/outputs from RSP/Keypad lists when Phase 3 yields no edges.
 
-    LX chain convention (using IA-diagram IDs):
-      710-LX500-1: in='500 BUS IN FROM XR/550'; outputs=['RSP 1', 'To 710-LX500-N', ...] padded with 'Spare'
-      710-LX500-N (N>=2): in='From 710-LX500-1'; outputs = remaining RSPs round-robin, padded
+    Groups LX splitters by bus (500, 600, ...) so multi-bus designs get one
+    panel root per bus instead of wiring LX600 splitters off 710-LX500-1.
+    Within each bus:
+      710-LX<bus>-1: in='<bus> BUS IN FROM XR/550'; outputs=['RSP ...', 'To ...', ...]
+      downstream:    in='From <parent>'; outputs=remaining bus RSPs + any deeper links
     KP convention (chained, mirrors LX):
-      710-KP-1: in='KEYPAD BUS IN FROM XR/550'; outputs=keypads + 'To 710-KP-N' links, padded
-      710-KP-N (N>=2): in='From 710-KP-1'; outputs = remaining keypads round-robin, padded
+      710-KP-1: in='KEYPAD BUS IN FROM XR/550'; outputs=keypads + 'To 710-KP-N' links
+      downstream: in='From <parent>'; outputs=remaining keypads + any deeper links
     """
     electrical_order = ordered_splitters(design.splitters)
+    by_id = {s.id: s for s in electrical_order}
     lx = [s for s in electrical_order if s.splitter_type == "LX"]
     kp = [s for s in electrical_order if s.splitter_type == "KP"]
     rsps = sorted(design.rsps, key=lambda r: r.number)
 
     if lx:
-        lx[0].inputs = {"LX-Bus In": "500 BUS IN FROM XR/550"}
-        outs = [f"RSP {rsps[0].number}"] if rsps else []
-        for chained in lx[1:3]:
-            outs.append(f"To {chained.id}")
-        while len(outs) < 3:
-            outs.append("Spare")
-        lx[0].outputs = outs[:3]
+        lx_by_bus: dict[str, list[Splitter]] = {}
+        for s in lx:
+            bus = lx_bus_number(s, by_id)
+            lx_by_bus.setdefault(bus, []).append(s)
 
-        downstream = lx[1:]
-        buckets: dict[str, list[str]] = {s.id: [] for s in downstream}
-        for i, r in enumerate(rsps[1:]):
-            if not downstream:
-                break
-            buckets[downstream[i % len(downstream)].id].append(f"RSP {r.number}")
-        upstream_id = lx[0].id
-        for s in downstream:
-            s.inputs = {"LX-Bus In": f"From {upstream_id}"}
-            outs = buckets[s.id]
-            while len(outs) < 3:
-                outs.append("Spare")
-            s.outputs = outs[:3]
+        bus_order = sorted(lx_by_bus, key=int)
+        rsps_by_bus: dict[str, list[RSP]] = {b: [] for b in bus_order}
 
-        # Warn if RSPs would be dropped (more RSPs than splitter outputs can hold)
-        capacity = 1 + 3 * len(downstream)  # LX-1 holds RSP-1; downstream holds 3 each
-        if len(rsps) > capacity:
-            print(f"  WARNING: {len(rsps)} RSPs but splitter capacity is {capacity} — "
-                  f"{len(rsps) - capacity} RSP(s) not assigned to a splitter output.")
+        if len(bus_order) == 1:
+            rsps_by_bus[bus_order[0]] = list(rsps)
+        else:
+            unassigned: list[RSP] = []
+            for r in rsps:
+                z_buses = {str((z // 100) * 100) for z in (r.zones or []) if z >= 500}
+                matched_bus = next((b for b in bus_order if b in z_buses), None)
+                if matched_bus is not None:
+                    rsps_by_bus[matched_bus].append(r)
+                else:
+                    unassigned.append(r)
+            for r in unassigned:
+                target_bus = min(
+                    bus_order,
+                    key=lambda b: (
+                        len(rsps_by_bus[b]) >= (2 * len(lx_by_bus[b]) + 1),
+                        len(rsps_by_bus[b]),
+                        int(b),
+                    ),
+                )
+                rsps_by_bus[target_bus].append(r)
+
+        for bus in bus_order:
+            bus_lx = lx_by_bus[bus]
+            bus_rsps = rsps_by_bus[bus]
+            _assign_bus_tree(
+                bus_lx,
+                [f"RSP {r.number}" for r in bus_rsps],
+                input_key="LX-Bus In",
+                root_input=f"{bus} BUS IN FROM XR/550",
+                reserve_root_leaf=True,
+            )
+            capacity = 2 * len(bus_lx) + 1
+            if len(bus_rsps) > capacity:
+                print(
+                    f"  WARNING: {len(bus_rsps)} RSPs on LX{bus} bus but splitter "
+                    f"capacity is {capacity} — {len(bus_rsps) - capacity} RSP(s) "
+                    f"not assigned to a splitter output."
+                )
 
     if kp:
-        # KP splitters daisy-chain off kp[0] exactly like the LX bus above —
-        # kp[0] is fed from the XR/550, every downstream KP splitter is fed
-        # "From 710-KP-1". (Earlier code parallelized them off the MSP, which
-        # produced wrong wiring on real designs — KP buses chain like LX buses.)
         non_service = [k for k in design.keypads if k.number != 1]
-        downstream = kp[1:]
+        _assign_bus_tree(
+            kp,
+            [f"KEYPAD #{k.number}" for k in non_service],
+            input_key="KP-Bus In",
+            root_input="KEYPAD BUS IN FROM XR/550",
+            reserve_root_leaf=False,
+        )
+        _sync_keypad_sources_from_splitters(design)
 
-        # kp[0]: keypads fill the slots not needed for chain links, then one
-        # "To 710-KP-N" link per downstream splitter, padded with "Spare".
-        kp[0].inputs = {"KP-Bus In": "KEYPAD BUS IN FROM XR/550"}
-        kp0_keypad_slots = max(0, 3 - len(downstream))
-        outs = [f"KEYPAD #{k.number}" for k in non_service[:kp0_keypad_slots]]
-        for chained in downstream:
-            outs.append(f"To {chained.id}")
-        while len(outs) < 3:
-            outs.append("Spare")
-        kp[0].outputs = outs[:3]
-
-        # Downstream KP splitters chain from kp[0] and carry the remaining keypads.
-        kp_buckets: dict[str, list[str]] = {s.id: [] for s in downstream}
-        for i, k in enumerate(non_service[kp0_keypad_slots:]):
-            if not downstream:
-                break
-            kp_buckets[downstream[i % len(downstream)].id].append(f"KEYPAD #{k.number}")
-        for s in downstream:
-            s.inputs = {"KP-Bus In": f"From {kp[0].id}"}
-            outs = kp_buckets[s.id]
-            while len(outs) < 3:
-                outs.append("Spare")
-            s.outputs = outs[:3]
-
-        # Warn if keypads exceed the chained capacity (kp[0] slots + 3 per downstream).
-        capacity = kp0_keypad_slots + 3 * len(downstream)
+        capacity = 2 * len(kp) + 1
         if len(non_service) > capacity:
-            print(f"  WARNING: {len(non_service)} non-service keypads but KP-bus capacity "
-                  f"is {capacity} — {len(non_service) - capacity} keypad(s) not assigned to a "
-                  f"splitter output.")
+            print(
+                f"  WARNING: {len(non_service)} non-service keypads but KP-bus "
+                f"capacity is {capacity} — {len(non_service) - capacity} keypad(s) "
+                f"not assigned to a splitter output."
+            )
 
 
 from paths import resource_path, output_dir
@@ -641,8 +739,9 @@ def build_dmp_design_from_pdf(
     prompt_routing: bool = False,
 ) -> DMPDesign:
     """Parse PDF data and build a DMPDesign object with user-prompted gaps."""
-    # Parse zone schedule from searchable PDF
-    parsed = parse_searchable_pdf(searchable_pdf)
+    # Parse zone schedule from searchable PDF (preferring the original vector
+    # PDF for rotated title-block address text)
+    parsed = parse_searchable_pdf(searchable_pdf, original_pdf=design_pdf)
     school_name = parsed.school_info.get("school_name", "Unknown School")
     school_code = parsed.school_info.get("loc_code", "")
 
@@ -659,11 +758,18 @@ def build_dmp_design_from_pdf(
     splitter_on_rsp: dict = {}
     riser_page = _detect_riser_page(design_pdf)
     try:
-        from extract_topology import merge_multiline_locations, merge_horizontal_locations
+        from extract_topology import (
+            merge_multiline_locations,
+            merge_horizontal_locations,
+            disambiguate_duplicate_splitters,
+        )
         spans = extract_spans(design_pdf, page_idx=riser_page)
         spans = merge_multiline_locations(spans)
         spans = merge_horizontal_locations(spans)
         devices = cluster_devices(spans)
+        devices, dup_splitter_notes = disambiguate_duplicate_splitters(devices)
+        for note in dup_splitter_notes:
+            print(f"  WARNING: {note}")
         print(f"  Devices from topology (page {riser_page}): {len(devices)}")
     except Exception as e:
         print(f"  Warning: could not extract topology from page {riser_page}: {e}")
@@ -818,14 +924,21 @@ def build_dmp_design_from_pdf(
             outputs=[],
         ))
 
-    # Splitter locations: a splitter drawn on an RSP box is in that RSP's room.
-    # This corrects the often-truncated location pulled from the riser label.
+    # Splitter locations: a splitter drawn inside an RSP or MSP box is in that
+    # cabinet's room. This corrects truncated/inherited labels from nearby
+    # devices outside the cabinet (e.g. a keypad sitting adjacent to the MSP).
     if splitter_on_rsp:
         rsp_loc = {r.number: r.location for r in design.rsps}
+        msp_loc = design.site_info.xr550_location
         for s in design.splitters:
-            rsp_id = splitter_on_rsp.get(s.id)
-            if rsp_id:
-                m = re.search(r"\d+", rsp_id)
+            container_id = splitter_on_rsp.get(s.id)
+            if not container_id:
+                continue
+            if container_id == "MSP":
+                if msp_loc and msp_loc != "TBD":
+                    s.location = msp_loc
+            else:
+                m = re.search(r"\d+", container_id)
                 if m and int(m.group()) in rsp_loc and rsp_loc[int(m.group())]:
                     s.location = rsp_loc[int(m.group())]
 
@@ -836,6 +949,7 @@ def build_dmp_design_from_pdf(
         applied = _apply_phase3_topology(design, riser_edges, devices) if riser_edges else 0
         if applied and _phase3_topology_complete(design):
             design.topology_source = "riser"
+            _sync_keypad_sources_from_splitters(design)
             print(f"  Splitter I/O from riser extraction ({applied} edges applied)")
         else:
             _auto_derive_splitter_io(design)

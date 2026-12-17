@@ -303,3 +303,169 @@ def test_phase3_completeness_allows_one_root_per_distinct_lx_bus():
     ])
 
     assert _phase3_topology_complete(design) is True
+
+
+def test_disambiguate_duplicate_splitters_assigns_next_free_slot_on_same_bus():
+    dup_a = _device("SPLITTER", "710-LX500-3", 100, 100)
+    dup_a.location = "BLDG A"
+    dup_b = _device("SPLITTER", "710-LX500-3", 300, 100)
+    dup_b.location = "BLDG B"
+    devices = [
+        _device("SPLITTER", "710-LX500-1", 0, 0),
+        _device("SPLITTER", "710-LX500-2", 50, 0),
+        dup_a,
+        _device("SPLITTER", "710-LX500-4", 200, 100),
+        dup_b,
+        _device("SPLITTER", "710-KP-1", 0, 50),
+        _device("SPLITTER", "710-KP-2", 50, 50),
+        _device("SPLITTER", "710-KP-2", 150, 50),
+    ]
+
+    updated, notes = topology.disambiguate_duplicate_splitters(devices)
+
+    assert [d.id for d in updated] == [
+        "710-LX500-1", "710-LX500-2", "710-LX500-3", "710-LX500-4",
+        "710-LX500-5", "710-KP-1", "710-KP-2", "710-KP-3",
+    ]
+    assert dup_b.id == "710-LX500-3"  # input Device not mutated
+    assert len(notes) == 2
+    assert "710-LX500-5" in notes[0] and "BLDG B" in notes[0]
+    assert "710-KP-3" in notes[1]
+
+
+def test_disambiguate_duplicate_splitters_fills_missing_slot_before_appending():
+    devices = [
+        _device("SPLITTER", "710-LX500-1", 0, 0),
+        _device("SPLITTER", "710-LX500-2", 50, 0),
+        _device("SPLITTER", "710-LX500-2", 150, 0),
+        _device("SPLITTER", "710-LX500-4", 250, 0),
+    ]
+
+    updated, notes = topology.disambiguate_duplicate_splitters(devices)
+
+    assert [d.id for d in updated] == [
+        "710-LX500-1", "710-LX500-2", "710-LX500-3", "710-LX500-4",
+    ]
+    assert len(notes) == 1
+
+
+def test_splitter_inside_msp_box_maps_to_msp_and_prefers_rsp_if_shared(monkeypatch):
+    msp_box = (0.0, 0.0, 200.0, 300.0)
+    shared_box = (300.0, 0.0, 500.0, 300.0)
+    msp = _device("MSP", "MSP", 100, 150)
+    lx600 = _device("SPLITTER", "710-LX600-1", 50, 40)
+    rsp1 = _device("RSP", "RSP1", 400, 150)
+    shared_msp = _device("MSP", "MSP", 400, 200)
+    shared_lx = _device("SPLITTER", "710-LX500-1", 350, 40)
+    monkeypatch.setattr(topology, "_riser_rectangles",
+                        lambda _path, _page: [msp_box, shared_box])
+
+    _, splitter_on_rsp = topology.compute_device_footprints(
+        [msp, lx600], [], Path("unused.pdf"), 0)
+    assert splitter_on_rsp == {"710-LX600-1": "MSP"}
+
+    _, shared_map = topology.compute_device_footprints(
+        [shared_msp, rsp1, shared_lx], [], Path("unused.pdf"), 0)
+    assert shared_map == {"710-LX500-1": "RSP1"}
+
+
+def test_colocated_keypad_inside_rsp_box_connects_to_cabinet_kp_splitter():
+    """A keypad drawn inside an RSP cabinet beside its KP splitter connects even
+    without an explicit internal wire, while service KP1 and wired keypads are untouched."""
+    msp = _device("MSP", "MSP", 50, 50)
+    kp1 = _device("SPLITTER", "710-KP-1", 80, 50)
+    service_kp = _device("KEYPAD", "KEYPAD 1", 90, 90)
+    rsp3 = _device("RSP", "RSP3", 500, 500)
+    kp2 = _device("SPLITTER", "710-KP-2", 480, 440)
+    keypad3 = _device("KEYPAD", "KEYPAD 3", 580, 530)
+    rsp4 = _device("RSP", "RSP4", 800, 500)
+    kp3 = _device("SPLITTER", "710-KP-3", 780, 440)
+    keypad4 = _device("KEYPAD", "KEYPAD 4", 880, 530)
+
+    footprints = {
+        "MSP": (0.0, 0.0, 140.0, 140.0),
+        "710-KP-1": (50.0, 20.0, 110.0, 80.0),
+        "KEYPAD 1": (70.0, 70.0, 110.0, 110.0),
+        "RSP3": (430.0, 410.0, 620.0, 590.0),
+        "710-KP-2": (450.0, 415.0, 520.0, 470.0),
+        "KEYPAD 3": (550.0, 505.0, 610.0, 560.0),  # does not touch 710-KP-2
+        "RSP4": (730.0, 410.0, 920.0, 590.0),
+        "710-KP-3": (750.0, 415.0, 820.0, 470.0),
+        "KEYPAD 4": (850.0, 505.0, 910.0, 560.0),
+    }
+    # Wire feeds 710-KP-1 -> 710-KP-2 and 710-KP-1 -> 710-KP-3, plus an
+    # explicit wire from 710-KP-1 directly to KEYPAD 4 (must NOT be overridden).
+    segments = [
+        ((80.0, 50.0), (480.0, 50.0)),
+        ((480.0, 50.0), (480.0, 440.0)),
+        ((480.0, 50.0), (780.0, 50.0)),
+        ((780.0, 50.0), (780.0, 440.0)),
+        ((80.0, 50.0), (80.0, 650.0)),
+        ((80.0, 650.0), (880.0, 650.0)),
+        ((880.0, 650.0), (880.0, 530.0)),
+    ]
+
+    pairs = {
+        (edge.src.id, edge.dst.id)
+        for edge in reconstruct_edges(
+            segments,
+            [msp, kp1, service_kp, rsp3, kp2, keypad3, rsp4, kp3, keypad4],
+            [],
+            footprints=footprints,
+        )
+    }
+
+    assert ("710-KP-2", "KEYPAD 3") in pairs
+    assert ("710-KP-1", "KEYPAD 4") in pairs
+    assert ("710-KP-3", "KEYPAD 4") not in pairs
+    assert not any(dst == "KEYPAD 1" for _src, dst in pairs)
+
+
+def test_auto_derive_groups_multi_bus_lx_and_chains_deep_buses():
+    """Multi-bus fallback must give each LX bus its own XR/550 root, route RSPs
+    by zone bus, and chain 4+ splitters per bus without orphaning any unit."""
+    design = DMPDesign(
+        rsps=[
+            RSP(number=1, location="R1", zones=list(range(501, 517))),
+            RSP(number=2, location="R2", zones=list(range(517, 533))),
+            RSP(number=3, location="R3", zones=list(range(533, 549))),
+            RSP(number=4, location="R4", zones=list(range(549, 565))),
+            RSP(number=5, location="R5", zones=list(range(601, 617))),
+            RSP(number=6, location="R6", zones=list(range(617, 633))),
+            RSP(number=7, location="R7", zones=list(range(633, 649))),
+            RSP(number=8, location="R8", zones=list(range(649, 665))),
+        ],
+        keypads=[
+            Keypad(number=1, source="MSP", location="MSP"),
+            Keypad(number=2, source="710-KP-1", location="OFFICE"),
+            Keypad(number=3, source="710-KP-1", location="MPR"),
+            Keypad(number=4, source="710-KP-1", location="WEST"),
+        ],
+        splitters=[
+            *(Splitter(f"710-LX500-{i}", "LX", location=f"L5-{i}", outputs=[]) for i in range(1, 6)),
+            *(Splitter(f"710-LX600-{i}", "LX", location=f"L6-{i}", outputs=[]) for i in range(1, 6)),
+            *(Splitter(f"710-KP-{i}", "KP", location=f"K-{i}", outputs=[]) for i in range(1, 4)),
+        ],
+    )
+
+    _auto_derive_splitter_io(design)
+
+    by_id = {s.id: s for s in design.splitters}
+    assert by_id["710-LX500-1"].inputs == {"LX-Bus In": "500 BUS IN FROM XR/550"}
+    assert by_id["710-LX600-1"].inputs == {"LX-Bus In": "600 BUS IN FROM XR/550"}
+    assert by_id["710-KP-1"].inputs == {"KP-Bus In": "KEYPAD BUS IN FROM XR/550"}
+
+    # No LX600 splitter may feed from an LX500 splitter.
+    for i in range(2, 6):
+        assert "LX600" in by_id[f"710-LX600-{i}"].inputs["LX-Bus In"]
+        assert "LX500" in by_id[f"710-LX500-{i}"].inputs["LX-Bus In"]
+
+    # Every splitter, RSP, and non-service keypad forms a complete, valid tree.
+    assert _phase3_topology_complete(design) is True
+
+    # Non-service keypad sources match their assigned KP splitter outputs.
+    kp_by_num = {k.number: k for k in design.keypads}
+    assert kp_by_num[1].source == "MSP"
+    for num in (2, 3, 4):
+        src = kp_by_num[num].source
+        assert f"KEYPAD #{num}" in by_id[src].outputs
