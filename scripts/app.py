@@ -1885,18 +1885,26 @@ class App:
             chart_output = next_rev_path(out_dir, f"{school_slug}_door_chart")
             with contextlib.redirect_stdout(self._redirector), \
                  contextlib.redirect_stderr(self._redirector):
-                inject(DOOR_CHART_TEMPLATE, dmp_design, chart_output)
-            return chart_output
+                warnings = inject(DOOR_CHART_TEMPLATE, dmp_design, chart_output)
+            return chart_output, warnings
 
-        def on_done(chart_path):
+        def on_done(result):
+            chart_path, warnings = result
             self._set_generating(None)
             self.door_chart_path = chart_path
             rev = chart_path.stem.rsplit("_rev", 1)[-1]
-            zones = len(self.session.design.zones) if self.session else 0
+            meta = f"{chart_path.name} · from {src.name}"
+            if warnings:
+                # Never silent: zones the template cannot hold would otherwise just
+                # be missing from the chart with nothing said.
+                count = len(warnings)
+                meta = (f"⚠ {count} warning{'s' if count != 1 else ''} · "
+                        f"{chart_path.name}")
+                messagebox.showwarning("Door chart warnings", "\n\n".join(warnings))
             self._show_toast(
                 f"Door chart rev {rev} ready",
                 action=("Open", lambda: open_file(chart_path)),
-                meta=f"{chart_path.name} · from {src.name}",
+                meta=meta,
                 folder=chart_path)
 
         def on_error(exc):

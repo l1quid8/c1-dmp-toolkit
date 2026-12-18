@@ -71,6 +71,8 @@ def _two_chart_design():
     """Two charts must occupy two stacked rows on one Terminal Can print page."""
     design = _mixed_design()
     design.rsps = design.rsps[:2]
+    owned = {z for rsp in design.rsps for z in rsp.zones}
+    design.master_zones = [z for z in design.master_zones if z.number in owned]
     return design
 
 

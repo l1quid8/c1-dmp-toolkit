@@ -637,6 +637,8 @@ class LocationConflict:
     options: list       # list[tuple[value: str, source: str]]
 
 
+# A zone row's existing supervisory label, e.g. 'PS-5: A/C LOSS'.
+_PS_ZONE_RE = re.compile(r"^PS-(\d+):\s*(A/?C|BATT)", re.IGNORECASE)
 _NUM_TOKEN_RE = re.compile(r"\d+")
 _FLOOR_NUM_RE = re.compile(r"\d+\s*(?:st|nd|rd|th)\b|\d+\s*(?:st|nd|rd|th)?\s*(?:flr|floor)\b", re.I)
 
@@ -1591,13 +1593,25 @@ def write_dmp_xlsx(design: DMPDesign, template_path: Path, output_path: Path,
             row = zone_to_row.get(zone.number)
             if row is None:
                 continue
-            if zone.device_type == "Supervisory":
+            loc = (zone.location or "").strip()
+            if not loc:
+                # Master truth: an explicitly blank zone stays blank; never invent
+                # SPARE or a PS label for a cell the Master sheet leaves empty.
+                description = ""
+            elif zone.device_type == "Supervisory":
+                # Keep the PS number the row already carries (a Master-sheet PS pair
+                # can sit outside its nominal expander block). Fall back to the
+                # positional RSP pairing only when the row has no PS label of its own.
                 rsp_num, ps_kind = zone_to_rsp_meta.get(zone.number, (0, "AC"))
+                m_ps = _PS_ZONE_RE.match(loc)
+                if m_ps:
+                    rsp_num = int(m_ps.group(1))
+                    ps_kind = "BATT" if m_ps.group(2).upper().startswith("BATT") else "AC"
                 description = f"PS-{rsp_num}: {'A/C LOSS' if ps_kind == 'AC' else 'BATT. TRBL'}"
             elif zone.device_type == "Spare":
                 description = "SPARE"
             else:
-                description = zone.location or ""
+                description = loc
             cell = master[f"B{row}"]
             cell.value = description
             # Re-apply explicit center alignment so the cell renders centered in Excel

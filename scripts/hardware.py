@@ -301,7 +301,16 @@ def _move_rsp_zone_addresses(design: DMPDesign, moves: dict[int, int],
 
 
 def sync_rsp_zone_buses(design: DMPDesign) -> int:
-    """Repair RSP ranges whose splitter feed already names a different LX bus."""
+    """Repair RSP ranges whose splitter feed already names a different LX bus.
+
+    Ranges a worksheet's Master sheet defined from its PS-N pairs (Van Gogh
+    rev2A) are never moved here: Master is the source of truth, so the editor
+    must not shift its zone descriptions to match a stale splitter feed. An
+    explicit splitter-bus change (renumber_splitter) still moves the attached
+    RSPs directly and clears that provenance.
+    """
+    if getattr(design, "master_rsp_ranges", False):
+        return 0
     by_id = {splitter.id: splitter for splitter in design.splitters}
     feeds = {edge.target.device_id: edge.source
              for edge in getattr(design, "connections", [])
@@ -515,6 +524,10 @@ def renumber_splitter(design: DMPDesign, splitter_id: str,
 
     old_id = splitter.id
     _move_rsp_zone_addresses(design, zone_moves, moving_rsps)
+    if zone_moves:
+        # The user explicitly moved a splitter (and its expanders) to another
+        # bus; later automatic repairs may follow the new wiring again.
+        design.master_rsp_ranges = False
     splitter.id = new_id
     _retoken_splitter_refs(design, old_id, new_id)
     if lx_bus is not None:

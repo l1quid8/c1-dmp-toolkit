@@ -525,11 +525,49 @@ def test_normalize_zone_descriptions_supervisory_not_clobbered_by_spare():
     assert by_num[516].location == "PS-1: BATT. TRBL"
 
 
-def test_ensure_editable_zones_noop_when_zones_exist():
+def test_ensure_editable_zones_preserves_existing_and_fills_installed_points():
     design = _populated_design()
-    before = list(design.zones)
+    existing = {z.number: z for z in design.zones}
     ensure_editable_zones(design)
-    assert design.zones == before
+    by_num = {z.number: z for z in design.zones}
+    # Existing zone rows are kept as-is; missing points of the two installed
+    # RSPs (501-532) are added once with blank descriptions (Master truth), last
+    # two points of each expander flagged Supervisory.
+    for number, zone in existing.items():
+        assert by_num[number] is zone
+    assert len(design.zones) == len(by_num) == 32
+    assert by_num[501].location == "FACP ROOM"
+    assert by_num[515].location == "PS-1: A/C LOSS"
+    assert by_num[503].location == "" and by_num[503].device_type == "Motion"
+    assert by_num[517].location == "" and by_num[517].device_type == "Motion"
+    assert by_num[531].location == ""
+    assert by_num[531].device_type == "Supervisory"
+    assert by_num[532].location == ""
+    assert by_num[532].device_type == "Supervisory"
+    # Idempotent: a second pass adds nothing.
+    ensure_editable_zones(design)
+    assert len(design.zones) == 32
+
+
+def test_ensure_editable_zones_adds_installed_rsp_range_missing_from_master():
+    """A Master sheet can leave an installed expander's whole point range blank
+    (e.g. descriptions moved elsewhere). Its installed points must remain in the
+    editable zone list instead of disappearing from the project."""
+    design = DMPDesign(
+        rsps=[RSP(number=8, location="BUILDING 2", zones=list(range(649, 665)))],
+        zones=[],
+    )
+    ensure_editable_zones(design)
+    normalize_zone_descriptions(design)
+    by_num = {z.number: z for z in design.zones}
+    assert sorted(by_num) == list(range(649, 665))
+    for num in range(649, 663):
+        assert by_num[num].location == "SPARE"
+        assert by_num[num].device_type == "Spare"
+    assert by_num[663].location == "PS-8: A/C LOSS"
+    assert by_num[663].device_type == "Supervisory"
+    assert by_num[664].location == "PS-8: BATT. TRBL"
+    assert by_num[664].device_type == "Supervisory"
 
 
 def test_sync_master_zones_preserves_ps_phrases():
@@ -542,7 +580,9 @@ def test_sync_master_zones_preserves_ps_phrases():
     assert by_num[515].is_ps_ac and by_num[515].description == "PS-1: A/C LOSS"
     assert by_num[516].is_ps_batt and by_num[516].description == "PS-1: BATT. TRBL"
     assert by_num[501].description == "FACP ROOM" and by_num[501].rsp_number == 1
-    assert design.master_zones_source == "point_info"
+    # A design whose descriptions came from a worksheet Master keeps that
+    # provenance, so editor-entry normalization never rewrites its labels.
+    assert design.master_zones_source == "master"
 
 
 def test_sync_then_serialize_round_trip():

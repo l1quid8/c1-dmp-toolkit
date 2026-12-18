@@ -104,3 +104,21 @@ def test_parse_folds_override_into_master_zones(tmp_path):
     assert z510.description == "PRINCIPAL OFFICE"
     assert z510.is_spare is False
     assert z510.rsp_number == 1
+
+
+def test_override_creates_zone_whose_master_description_is_blank(tmp_path):
+    """If Master's description cell is blank, _parse_master_zones skips the row;
+    a hand-typed Point Info override for that row must still create the zone."""
+    wb = _wb_with_point_info(b_override={13: "PRINCIPAL OFFICE"})
+    wb["Master"]["B11"].value = None  # Z510's Master description left blank
+    exp = wb.create_sheet("DMP 714 Exp Mod")
+    exp["A4"], exp["B4"], exp["C4"], exp["D4"] = "DMP 714-16 #", 1, "501 - 516", "Bldg A"
+    path = tmp_path / "blank-master-override.xlsx"
+    wb.save(path)
+
+    design = parse_dmp_worksheet(path)
+    by_num = {z.number: z for z in design.master_zones}
+    assert 510 in by_num
+    assert by_num[510].description == "PRINCIPAL OFFICE"
+    assert by_num[510].rsp_number == 1 and not by_num[510].is_spare
+    assert [z.number for z in design.master_zones] == sorted(by_num)
