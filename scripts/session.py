@@ -389,30 +389,54 @@ def design_from_dict(d: dict) -> DMPDesign:
 # sync_master_zones before any save or export.
 
 def ensure_editable_zones(design: DMPDesign, *, merge_missing: bool = False) -> None:
-    """Synthesize editable ZoneInfo rows when only master_zones exist.
+    """Synthesize editable ZoneInfo rows for zones the parser could not read.
 
-    Happens when a worksheet was loaded whose Point Info formulas were never
-    evaluated by Excel (openpyxl data_only=True reads None), so the parser got
-    master_zones but no zones.
+    Two cases:
+      * A worksheet was loaded whose Point Info formulas were never evaluated
+        by Excel (openpyxl data_only=True reads None), so the parser got
+        master_zones but no zones. Synthesize the editable rows from Master.
+      * A Master sheet leaves an installed expander's point range blank (room
+        descriptions moved elsewhere or not filled in yet) while the expander
+        itself is still defined with its points. Every installed point must
+        stay visible and editable, so missing RSP points are added as SPARE —
+        or the paired power supply's supervisory labels for the last two
+        points, matching the generator's positional convention.
 
     Hardware mutations can request merge_missing to retain Master-only rows
     from partial imports while keeping already edited ZoneInfo objects intact.
     """
-    if (design.zones and not merge_missing) or not design.master_zones:
-        return
     existing = {zone.number for zone in design.zones}
-    for mz in design.master_zones:
-        if mz.number in existing:
-            continue
-        if mz.is_spare:
-            loc, dtype = "SPARE", "Spare"
-        elif mz.is_ps_ac or mz.is_ps_batt:
-            loc, dtype = mz.description, "Supervisory"
-        else:
-            loc, dtype = mz.description, "Motion"
-        design.zones.append(ZoneInfo(number=mz.number, location=loc,
-                                     device_type=dtype, partition=1))
-        existing.add(mz.number)
+    if design.master_zones and (merge_missing or not design.zones):
+        for mz in design.master_zones:
+            if mz.number in existing:
+                continue
+            if mz.is_spare:
+                loc, dtype = "SPARE", "Spare"
+            elif mz.is_ps_ac or mz.is_ps_batt:
+                loc, dtype = mz.description, "Supervisory"
+            else:
+                loc, dtype = mz.description, "Motion"
+            design.zones.append(ZoneInfo(number=mz.number, location=loc,
+                                         device_type=dtype, partition=1))
+            existing.add(mz.number)
+    added = False
+    for rsp in design.rsps:
+        ordered = sorted(rsp.zones)
+        for index, number in enumerate(ordered):
+            if number in existing:
+                continue
+            if len(ordered) >= 2 and index == len(ordered) - 2:
+                loc, dtype = f"PS-{rsp.number}: A/C LOSS", "Supervisory"
+            elif len(ordered) >= 2 and index == len(ordered) - 1:
+                loc, dtype = f"PS-{rsp.number}: BATT. TRBL", "Supervisory"
+            else:
+                loc, dtype = "SPARE", "Spare"
+            design.zones.append(ZoneInfo(number=number, location=loc,
+                                         device_type=dtype, partition=1))
+            existing.add(number)
+            added = True
+    if added:
+        design.zones.sort(key=lambda zone: zone.number)
 
 
 def normalize_zone_descriptions(design: DMPDesign) -> None:

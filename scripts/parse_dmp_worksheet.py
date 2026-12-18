@@ -544,13 +544,20 @@ def _apply_overrides_to_master_zones(master_zones: list[Zone],
     rules as ``_parse_master_zones``). A real-room override on a SPARE zone clears
     ``is_spare`` and re-derives its owning RSP from the zone ranges; a re-typed PS
     label restores the supervisory flags and rsp_number from the ``PS-N:`` prefix.
+
+    An override for a zone whose Master description cell was blank (so
+    ``_parse_master_zones`` skipped the row) creates that zone row first.
     """
     by_number = {z.number: z for z in master_zones}
     zone_to_rsp = {z: r.number for r in rsps for z in r.zones}
+    added = False
     for num, text in overrides.items():
         z = by_number.get(num)
         if z is None:
-            continue
+            z = Zone(number=num, description=text, rsp_number=zone_to_rsp.get(num))
+            master_zones.append(z)
+            by_number[num] = z
+            added = True
         z.description = text
         m_ac = _PS_AC_RE.match(text)
         m_batt = _PS_BATT_RE.match(text)
@@ -565,6 +572,8 @@ def _apply_overrides_to_master_zones(master_zones: list[Zone],
             z.rsp_number = None
         else:
             z.rsp_number = zone_to_rsp.get(num)
+    if added:
+        master_zones.sort(key=lambda zone: zone.number)
 
 
 def _parse_master_zones(ws, rsps: list[RSP]) -> list[Zone]:
