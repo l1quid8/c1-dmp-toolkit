@@ -419,13 +419,20 @@ def ensure_editable_zones(design: DMPDesign, *, merge_missing: bool = False) -> 
             design.zones.append(ZoneInfo(number=mz.number, location=loc,
                                          device_type=dtype, partition=1))
             existing.add(mz.number)
+    # A partially evaluated worksheet can leave Master as the only source for some
+    # points, so prefer its text before falling back to a positional default.
+    master_by_number = {mz.number: mz for mz in design.master_zones}
     added = False
     for rsp in design.rsps:
         ordered = sorted(rsp.zones)
         for index, number in enumerate(ordered):
             if number in existing:
                 continue
-            if len(ordered) >= 2 and index == len(ordered) - 2:
+            mz = master_by_number.get(number)
+            if mz is not None and not mz.is_spare:
+                loc = mz.description
+                dtype = "Supervisory" if (mz.is_ps_ac or mz.is_ps_batt) else "Motion"
+            elif len(ordered) >= 2 and index == len(ordered) - 2:
                 loc, dtype = f"PS-{rsp.number}: A/C LOSS", "Supervisory"
             elif len(ordered) >= 2 and index == len(ordered) - 1:
                 loc, dtype = f"PS-{rsp.number}: BATT. TRBL", "Supervisory"

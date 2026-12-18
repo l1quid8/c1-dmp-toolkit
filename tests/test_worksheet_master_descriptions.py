@@ -52,3 +52,20 @@ def test_master_only_descriptions_survive_with_editable_values_taking_priority(t
     write_dmp_xlsx(design, TEMPLATE, output)
     reread = parse_dmp_worksheet(output)
     assert {zone.number: zone.description for zone in reread.master_zones} == expected
+
+
+def test_supervisory_row_outside_every_rsp_keeps_its_ps_number(tmp_path):
+    """Rooms can be moved off an expander while its power supply pair is left behind,
+    so the PS rows no longer sit in any RSP range. Writing a bare 'PS-0' there loses
+    the pair's number; the label already on the row must survive a round trip."""
+    design = DMPDesign()
+    design.rsps.append(RSP(1, "BUILDING 1", list(range(501, 517))))
+    design.zones.extend(ZoneInfo(zone, f"ROOM {zone}", "Motion") for zone in range(501, 515))
+    design.zones.append(ZoneInfo(579, "PS-5: A/C LOSS", "Supervisory"))
+    design.zones.append(ZoneInfo(580, "PS-5: BATT. TRBL", "Supervisory"))
+    output = tmp_path / "unowned-ps.xlsx"
+    write_dmp_xlsx(design, TEMPLATE, output)
+    reread = parse_dmp_worksheet(output)
+    descriptions = {zone.number: zone.description for zone in reread.master_zones}
+    assert descriptions[579] == "PS-5: A/C LOSS"
+    assert descriptions[580] == "PS-5: BATT. TRBL"

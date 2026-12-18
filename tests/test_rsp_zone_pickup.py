@@ -111,3 +111,42 @@ def test_ensure_editable_zones_fills_gap_inside_an_installed_range(tmp_path):
     assert by_num[510].location == "SPARE" and by_num[510].device_type == "Spare"
     assert by_num[509].location == "ROOM 509"
     assert by_num[515].location == "PS-1: A/C LOSS"
+
+
+def test_partially_evaluated_workbook_keeps_master_text(tmp_path):
+    """A workbook where only some Point Info sheets were evaluated leaves Master as
+    the only source for the rest. Those rows must not be flattened to SPARE, and the
+    paired power supply's two points stay positional."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    master = wb.create_sheet("Master")
+    master["A1"], master["B1"] = "ZONE #", "ZONE DESCRIPTION"
+    for offset, zone in enumerate(range(501, 533)):
+        master.cell(2 + offset, 1, f"Z{zone}")
+        master.cell(2 + offset, 2, f"ROOM {zone}")
+    exp = wb.create_sheet("DMP 714 Exp Mod")
+    exp["A3"] = "DMP 714- * NUMBER"
+    exp["A4"], exp["B4"], exp["C4"], exp["D4"] = "DMP 714-16 #", 1, "501 - 516", "BUILDING 1"
+    exp["A5"], exp["B5"], exp["C5"], exp["D5"] = "DMP 714-16 #", 2, "517 - 532", "BUILDING 2"
+    evaluated = wb.create_sheet("DMP 714-16 Point Info (1)")
+    evaluated["A3"], evaluated["B3"] = "DMP POINTS", "LOCATION OF DEVICES"
+    for offset, zone in enumerate(range(501, 517)):
+        evaluated.cell(4 + offset, 1, str(zone))
+        evaluated.cell(4 + offset, 2, f"ROOM {zone}")
+    formula = wb.create_sheet("DMP 714-16 Point Info (2)")
+    formula["A3"], formula["B3"] = "DMP POINTS", "LOCATION OF DEVICES"
+    for offset, zone in enumerate(range(517, 533)):
+        formula.cell(4 + offset, 1, f"=Master!A{18 + offset}")
+        formula.cell(4 + offset, 2, f"=Master!B{18 + offset}")
+    path = tmp_path / "partial.xlsx"
+    wb.save(path)
+
+    design = parse_dmp_worksheet(path)
+    assert design.zones == []
+    ensure_editable_zones(design)
+    normalize_zone_descriptions(design)
+    by_num = {z.number: z for z in design.zones}
+    assert sorted(by_num) == list(range(501, 533))
+    assert by_num[520].location == "ROOM 520" and by_num[520].device_type == "Motion"
+    assert by_num[531].location == "PS-2: A/C LOSS"
+    assert by_num[532].location == "PS-2: BATT. TRBL"

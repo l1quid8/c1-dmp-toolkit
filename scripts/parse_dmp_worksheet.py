@@ -660,6 +660,12 @@ def _master_zones_from_point_info(zones: list[ZoneInfo], rsps: list[RSP]) -> lis
                 rsp_number=None, is_spare=True,
             ))
         elif dtype == "supervisory" or "TROUBLE" in loc_up:
+            # Prefer the number already typed in the label: a supervisory row can sit
+            # outside every RSP's range (rooms moved, PS rows left behind), where
+            # ownership alone would yield a bare 'PS:'.
+            m_ps = _PS_AC_RE.match(loc) or _PS_BATT_RE.match(loc)
+            if m_ps:
+                rsp_num = int(m_ps.group(1))
             ps = f"PS-{rsp_num}" if rsp_num else "PS"
             if "BATT" in loc_up:
                 out.append(Zone(
