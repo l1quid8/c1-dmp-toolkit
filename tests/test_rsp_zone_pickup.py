@@ -120,9 +120,11 @@ def test_ensure_editable_zones_fills_gap_inside_an_installed_range(tmp_path):
 
 
 def test_master_ps_labels_stay_where_the_master_sheet_puts_them(tmp_path):
-    """Van Gogh rev2A shape: Master's PS-N pair labels are shifted (PS-6 sits on
-    the previous expander's last two points) and the last expander's range is
-    blank. The editor zones must mirror Master descriptions exactly instead of
+    """Partial Master (only Z601-Z664 populated): its PS-6..PS-8 labels sit one
+    block earlier than the hardware ranges and the last range is blank. With no
+    complete PS-1..PS-8 set the Master blocks would overlap (RSP 5 and RSP 6
+    both claiming 601-616), so the Exp Mod ranges stay in charge — and the
+    editor zones must still mirror Master descriptions verbatim instead of
     renumbering the PS labels positionally or filling blanks with SPARE."""
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
@@ -175,6 +177,127 @@ def test_master_ps_labels_stay_where_the_master_sheet_puts_them(tmp_path):
     assert master_desc[647] == "PS-8: A/C LOSS"
     assert master_desc[649] == ""
     assert design.master_zones_source == "master"
+
+
+def _rev2a_shape_workbook(path: Path) -> Path:
+    """Van Gogh rev2A: the Exp Mod sheet still lists RSP 5-8 at 601-664, while
+    Master's room blocks and PS-1..PS-8 pairs sit at 501, 517, 533, 549, 565,
+    601, 617, 633 (PS-5 at 579/580 ... PS-8 at 647/648) and the old Z649-Z664
+    range is blank — there is no RSP-9."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    master = wb.create_sheet("Master")
+    master["A1"], master["B1"] = "ZONE #", "ZONE DESCRIPTION"
+    blocks = [(501, 516), (517, 532), (533, 548), (549, 564),
+              (565, 580), (601, 616), (617, 632), (633, 648)]
+    row = 2
+    for number, (start, end) in enumerate(blocks, 1):
+        for zone in range(start, end + 1):
+            master.cell(row, 1, f"Z{zone}")
+            if zone == end - 1:
+                master.cell(row, 2, f"PS-{number}: A/C LOSS")
+            elif zone == end:
+                master.cell(row, 2, f"PS-{number}: BATT. TRBL")
+            elif number == 5 and 574 <= zone <= 578:
+                pass  # blank on Master inside RSP 5's range
+            else:
+                master.cell(row, 2, f"ROOM {zone}")
+            row += 1
+    for zone in range(649, 665):  # Master keeps the rows, descriptions blank
+        master.cell(row, 1, f"Z{zone}")
+        row += 1
+    exp = wb.create_sheet("DMP 714 Exp Mod")
+    exp["A3"], exp["C3"], exp["D3"] = "DMP 714- * NUMBER", "POINTS", "LOCATION OF BOARD"
+    hardware = [(501, 516), (517, 532), (533, 548), (549, 564),
+                (601, 616), (617, 632), (633, 648), (649, 664)]
+    for number, (start, end) in enumerate(hardware, 1):
+        exp.cell(3 + number, 1, "DMP 714-16 #")
+        exp.cell(3 + number, 2, number)
+        exp.cell(3 + number, 3, f"{start} - {end}")
+        exp.cell(3 + number, 4, f"BUILDING {number}")
+    wb.save(path)
+    return path
+
+
+def test_master_ps_pairs_define_rsp_ranges_without_inventing_rsp9(tmp_path):
+    """Master truth: PS-5..PS-8 sit on 579/580, 615/616, 631/632, 647/648, so
+    RSP 5-8 own 565-580, 601-616, 617-632, 633-648. Z649-Z664 is not any RSP's
+    range (there is no RSP-9) and must not be materialized as blank rows."""
+    design = parse_dmp_worksheet(_rev2a_shape_workbook(tmp_path / "rev2a.xlsx"))
+
+    assert [(r.number, min(r.zones), max(r.zones), len(r.zones)) for r in design.rsps] == [
+        (1, 501, 516, 16), (2, 517, 532, 16), (3, 533, 548, 16), (4, 549, 564, 16),
+        (5, 565, 580, 16), (6, 601, 616, 16), (7, 617, 632, 16), (8, 633, 648, 16),
+    ]
+
+    ensure_editable_zones(design)
+    normalize_zone_descriptions(design)
+    by_num = {z.number: z for z in design.zones}
+
+    assert sorted(by_num) == list(range(501, 581)) + list(range(601, 649))
+    assert not any(649 <= number <= 664 for number in by_num)
+    expander = {n: r.number for r in design.rsps for n in r.zones}
+    assert {expander[n] for n in range(565, 581)} == {5}
+    assert {expander[n] for n in range(601, 617)} == {6}
+    assert {expander[n] for n in range(617, 633)} == {7}
+    assert {expander[n] for n in range(633, 649)} == {8}
+    assert by_num[579].location == "PS-5: A/C LOSS" and by_num[579].device_type == "Supervisory"
+    assert by_num[647].location == "PS-8: A/C LOSS" and by_num[648].location == "PS-8: BATT. TRBL"
+    # Blank Master cells inside RSP 5's range stay blank (FILL IN), never SPARE.
+    for number in range(574, 579):
+        assert by_num[number].location == ""
+
+
+def test_master_ps_pairs_give_eight_clean_door_chart_blocks(tmp_path):
+    from inject_door_chart import _build_chart_blocks
+
+    design = parse_dmp_worksheet(_rev2a_shape_workbook(tmp_path / "rev2a.xlsx"))
+    blocks, warnings = _build_chart_blocks(design)
+
+    assert warnings == []
+    assert [(b.rsp_number, b.is_extra, b.zones[0], b.zones[-1], b.ps_ac_zone, b.ps_batt_zone)
+            for b in blocks] == [
+        (1, False, 501, 516, 515, 516),
+        (2, False, 517, 532, 531, 532),
+        (3, False, 533, 548, 547, 548),
+        (4, False, 549, 564, 563, 564),
+        (5, False, 565, 580, 579, 580),
+        (6, False, 601, 616, 615, 616),
+        (7, False, 617, 632, 631, 632),
+        (8, False, 633, 648, 647, 648),
+    ]
+
+
+def test_duplicate_master_ps_pair_keeps_the_hardware_range(tmp_path):
+    """A copied PS-4 pair (rev2 shape: 563/564 and 579/580) must not drag RSP 4
+    off its hardware block; the duplicate stays an unowned extra row."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    master = wb.create_sheet("Master")
+    master["A1"], master["B1"] = "ZONE #", "ZONE DESCRIPTION"
+    row = 2
+    for number, (start, end) in enumerate(
+            [(501, 516), (517, 532), (533, 548), (549, 564)], 1):
+        for zone in range(start, end + 1):
+            master.cell(row, 1, f"Z{zone}")
+            master.cell(row, 2, f"PS-{number}: A/C LOSS" if zone == end - 1 else
+                        f"PS-{number}: BATT. TRBL" if zone == end else f"ROOM {zone}")
+            row += 1
+    master.cell(row, 1, "Z579"); master.cell(row, 2, "PS-4: A/C LOSS"); row += 1
+    master.cell(row, 1, "Z580"); master.cell(row, 2, "PS-4: BATT. TRBL"); row += 1
+    exp = wb.create_sheet("DMP 714 Exp Mod")
+    exp["A3"] = "DMP 714- * NUMBER"
+    for number, (start, end) in enumerate(
+            [(501, 516), (517, 532), (533, 548), (549, 564), (601, 616), (617, 632)], 1):
+        exp.cell(3 + number, 1, "DMP 714-16 #")
+        exp.cell(3 + number, 2, number)
+        exp.cell(3 + number, 3, f"{start} - {end}")
+    path = tmp_path / "dup-ps.xlsx"
+    wb.save(path)
+
+    design = parse_dmp_worksheet(path)
+    rsp4 = next(r for r in design.rsps if r.number == 4)
+    assert (min(rsp4.zones), max(rsp4.zones)) == (549, 564)
 
 
 def test_partially_evaluated_workbook_keeps_master_text(tmp_path):

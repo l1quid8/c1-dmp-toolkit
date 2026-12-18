@@ -185,6 +185,11 @@ def parse_dmp_worksheet(xlsx_path: str | Path) -> DMPDesign:
             fwb.close()
         if overrides:
             _apply_overrides_to_master_zones(design.master_zones, overrides, design.rsps)
+        # Master truth: a field-edited Master can move each room block and its
+        # PS-N pair one block earlier than the 'DMP 714 Exp Mod' sheet still shows.
+        # Each PS-N pair marks the last two points of RSP N's block, so Master's
+        # pairs define the RSP ranges when they are unambiguous.
+        _apply_master_ps_ranges(design.rsps, design.master_zones)
 
     if "DMP 505-12_G Power Supply 1-10" in wb.sheetnames:
         design.power_supplies = _parse_power_supplies(wb["DMP 505-12_G Power Supply 1-10"])
@@ -630,6 +635,75 @@ def _parse_master_zones(ws, rsps: list[RSP]) -> list[Zone]:
             is_ps_batt=is_ps_batt,
         ))
     return out
+
+
+def _apply_master_ps_ranges(rsps: list[RSP], master_zones: list[Zone]) -> None:
+    """Let Master's PS-N pairs define each RSP's point block.
+
+    A tech can move room descriptions and renumber the PS-N pairs on Master
+    without updating the 'DMP 714 Exp Mod' sheet (Van Gogh rev2A: Master's
+    PS-5..PS-8 sit on 579/580, 615/616, 631/632, 647/648 while the hardware
+    sheet still lists 5..8 at 601..664). Each PS-N pair marks the last two
+    points of RSP N's block, so the block ends on the PS-N BATT. TRBL zone and
+    spans as many points as the RSP already has (16 for 714-16, 8 for 714-8).
+
+    Ranges are only replaced when every proposed block is valid and no two
+    blocks overlap: a stale/conflicting Master then leaves the hardware sheet
+    in charge instead of inventing a broken layout. Points past the last PS
+    pair (rev2A: Z649-Z664) belong to no RSP, so no RSP-9 is invented for them.
+    """
+    if not rsps or not master_zones:
+        return
+    rsp_by_num = {rsp.number: rsp for rsp in rsps}
+    ends: dict[int, set[int]] = {}
+    for zone in master_zones:
+        if not zone.is_ps_batt or not zone.rsp_number:
+            continue
+        if zone.rsp_number in rsp_by_num:
+            ends.setdefault(zone.rsp_number, set()).add(zone.number)
+    if not ends:
+        return
+
+    proposals: dict[int, list[int]] = {}
+    for rsp in rsps:
+        candidates = sorted(ends.get(rsp.number, ()))
+        if not candidates or not rsp.zones:
+            continue
+        current_end = max(rsp.zones)
+        if current_end in candidates:
+            # Duplicate pair (e.g. a copied PS-4 row): keep the block the
+            # hardware sheet already defines for this RSP.
+            end = current_end
+        elif len(candidates) == 1:
+            end = candidates[0]
+        else:
+            continue  # ambiguous — leave this RSP on its hardware range
+        width = len(rsp.zones) if len(rsp.zones) in (8, 16) else 16
+        start = end - width + 1
+        if start < 500 or end > 999:
+            continue
+        proposals[rsp.number] = list(range(start, end + 1))
+    if not proposals:
+        return
+
+    owner: dict[int, int] = {}
+    for number, block in proposals.items():
+        for zone in block:
+            if zone in owner:
+                return  # overlapping proposals — keep the hardware ranges
+            owner[zone] = number
+    kept = {zone for rsp in rsps if rsp.number not in proposals for zone in rsp.zones}
+    if kept & set(owner):
+        return  # a proposed block would steal a point from an unchanged RSP
+
+    for rsp in rsps:
+        if rsp.number in proposals:
+            rsp.zones = proposals[rsp.number]
+    zone_to_rsp = {zone: rsp.number for rsp in rsps for zone in rsp.zones}
+    for zone in master_zones:
+        if zone.is_ps_ac or zone.is_ps_batt or zone.is_spare:
+            continue
+        zone.rsp_number = zone_to_rsp.get(zone.number)
 
 
 def _master_zones_from_point_info(zones: list[ZoneInfo], rsps: list[RSP]) -> list[Zone]:
