@@ -369,6 +369,7 @@ def design_from_dict(d: dict) -> DMPDesign:
         import_notes=[str(x) for x in d.get("import_notes") or [] if str(x).strip()],
         topology_source=d.get("topology_source", ""),
         master_zones_source=d.get("master_zones_source", ""),
+        master_rsp_ranges=bool(d.get("master_rsp_ranges", False)),
         dmp_status=d.get("dmp_status", ""),
         connections=[_connection_from_dict(x) for x in d.get("connections") or []],
         riser_document=_riser_document_from_dict(d.get("riser_document")),

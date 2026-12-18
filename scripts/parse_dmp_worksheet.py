@@ -117,6 +117,7 @@ class DMPDesign:
     import_notes: list[str] = field(default_factory=list)    # user-facing PDF import notices (e.g. renamed duplicate splitters)
     topology_source: str = ""                                # "riser" | "auto-derived"
     master_zones_source: str = ""                            # "master" | "point_info"
+    master_rsp_ranges: bool = False                           # RSP point blocks defined by Master PS-N pairs
     dmp_status: str = ""                                     # "DRAFT" | "FINAL" | "" (DMPStatus doc prop)
     connections: list[TopologyConnection] = field(default_factory=list)
     riser_document: Optional[RiserDocument] = None
@@ -189,7 +190,8 @@ def parse_dmp_worksheet(xlsx_path: str | Path) -> DMPDesign:
         # PS-N pair one block earlier than the 'DMP 714 Exp Mod' sheet still shows.
         # Each PS-N pair marks the last two points of RSP N's block, so Master's
         # pairs define the RSP ranges when they are unambiguous.
-        _apply_master_ps_ranges(design.rsps, design.master_zones)
+        if _apply_master_ps_ranges(design.rsps, design.master_zones):
+            design.master_rsp_ranges = True
 
     if "DMP 505-12_G Power Supply 1-10" in wb.sheetnames:
         design.power_supplies = _parse_power_supplies(wb["DMP 505-12_G Power Supply 1-10"])
@@ -637,7 +639,7 @@ def _parse_master_zones(ws, rsps: list[RSP]) -> list[Zone]:
     return out
 
 
-def _apply_master_ps_ranges(rsps: list[RSP], master_zones: list[Zone]) -> None:
+def _apply_master_ps_ranges(rsps: list[RSP], master_zones: list[Zone]) -> bool:
     """Let Master's PS-N pairs define each RSP's point block.
 
     A tech can move room descriptions and renumber the PS-N pairs on Master
@@ -651,9 +653,11 @@ def _apply_master_ps_ranges(rsps: list[RSP], master_zones: list[Zone]) -> None:
     blocks overlap: a stale/conflicting Master then leaves the hardware sheet
     in charge instead of inventing a broken layout. Points past the last PS
     pair (rev2A: Z649-Z664) belong to no RSP, so no RSP-9 is invented for them.
+
+    Returns True when at least one RSP range actually changed.
     """
     if not rsps or not master_zones:
-        return
+        return False
     rsp_by_num = {rsp.number: rsp for rsp in rsps}
     ends: dict[int, set[int]] = {}
     for zone in master_zones:
@@ -662,7 +666,7 @@ def _apply_master_ps_ranges(rsps: list[RSP], master_zones: list[Zone]) -> None:
         if zone.rsp_number in rsp_by_num:
             ends.setdefault(zone.rsp_number, set()).add(zone.number)
     if not ends:
-        return
+        return False
 
     proposals: dict[int, list[int]] = {}
     for rsp in rsps:
@@ -684,26 +688,29 @@ def _apply_master_ps_ranges(rsps: list[RSP], master_zones: list[Zone]) -> None:
             continue
         proposals[rsp.number] = list(range(start, end + 1))
     if not proposals:
-        return
+        return False
 
     owner: dict[int, int] = {}
     for number, block in proposals.items():
         for zone in block:
             if zone in owner:
-                return  # overlapping proposals — keep the hardware ranges
+                return False  # overlapping proposals — keep the hardware ranges
             owner[zone] = number
     kept = {zone for rsp in rsps if rsp.number not in proposals for zone in rsp.zones}
     if kept & set(owner):
-        return  # a proposed block would steal a point from an unchanged RSP
+        return False  # a proposed block would steal a point from an unchanged RSP
 
+    changed = False
     for rsp in rsps:
-        if rsp.number in proposals:
+        if rsp.number in proposals and list(rsp.zones) != proposals[rsp.number]:
             rsp.zones = proposals[rsp.number]
+            changed = True
     zone_to_rsp = {zone: rsp.number for rsp in rsps for zone in rsp.zones}
     for zone in master_zones:
         if zone.is_ps_ac or zone.is_ps_batt or zone.is_spare:
             continue
         zone.rsp_number = zone_to_rsp.get(zone.number)
+    return changed
 
 
 def _master_zones_from_point_info(zones: list[ZoneInfo], rsps: list[RSP]) -> list[Zone]:

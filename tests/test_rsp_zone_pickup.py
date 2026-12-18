@@ -300,6 +300,36 @@ def test_duplicate_master_ps_pair_keeps_the_hardware_range(tmp_path):
     assert (min(rsp4.zones), max(rsp4.zones)) == (549, 564)
 
 
+def test_master_derived_ranges_survive_the_editor_bus_repair_and_reload(tmp_path):
+    """The editor's LX-bus repair must not shift Master-derived ranges back to
+    the stale Exp Mod sheet: rev2A's splitters still feed RSP 5-8 from LX600."""
+    from hardware import sync_rsp_zone_buses
+    from parse_dmp_worksheet import Splitter
+    from session import Session, load_session, save_session
+
+    design = parse_dmp_worksheet(_rev2a_shape_workbook(tmp_path / "rev2a.xlsx"))
+    design.splitters = [
+        Splitter("710-LX600-5", "LX", outputs=["RSP-5", "Spare", "Spare"]),
+        Splitter("710-LX600-4", "LX", outputs=["RSP-6", "Spare", "Spare"]),
+        Splitter("710-LX600-3", "LX", outputs=["RSP-7", "Spare", "Spare"]),
+        Splitter("710-LX600-2", "LX", outputs=["RSP-8", "Spare", "Spare"]),
+    ]
+    assert design.master_rsp_ranges is True
+    assert sync_rsp_zone_buses(design) == 0
+    assert [(r.number, min(r.zones), max(r.zones)) for r in design.rsps][4:] == [
+        (5, 565, 580), (6, 601, 616), (7, 617, 632), (8, 633, 648),
+    ]
+
+    path = tmp_path / "rev2a.dmps"
+    save_session(Session(design=design, source_kind="xlsx",
+                         source_name="rev2a.xlsx", path=path))
+    reloaded = load_session(path)
+    assert reloaded.design.master_rsp_ranges is True
+    assert sync_rsp_zone_buses(reloaded.design) == 0
+    assert (min(next(r for r in reloaded.design.rsps if r.number == 5).zones),
+            max(next(r for r in reloaded.design.rsps if r.number == 5).zones)) == (565, 580)
+
+
 def test_partially_evaluated_workbook_keeps_master_text(tmp_path):
     """A workbook where only some Point Info sheets were evaluated leaves Master as
     the only source for the rest. Those rows must keep the Master description
