@@ -398,9 +398,10 @@ def ensure_editable_zones(design: DMPDesign, *, merge_missing: bool = False) -> 
       * A Master sheet leaves an installed expander's point range blank (room
         descriptions moved elsewhere or not filled in yet) while the expander
         itself is still defined with its points. Every installed point must
-        stay visible and editable, so missing RSP points are added as SPARE —
-        or the paired power supply's supervisory labels for the last two
-        points, matching the generator's positional convention.
+        stay visible and editable, so missing RSP points are added with a blank
+        description — Master is the source of truth and never gets SPARE or
+        PS-N text invented for cells it left empty. Legacy point-info designs
+        still get the positional labels from normalize_zone_descriptions.
 
     Hardware mutations can request merge_missing to retain Master-only rows
     from partial imports while keeping already edited ZoneInfo objects intact.
@@ -429,15 +430,18 @@ def ensure_editable_zones(design: DMPDesign, *, merge_missing: bool = False) -> 
             if number in existing:
                 continue
             mz = master_by_number.get(number)
-            if mz is not None and not mz.is_spare:
-                loc = mz.description
-                dtype = "Supervisory" if (mz.is_ps_ac or mz.is_ps_batt) else "Motion"
-            elif len(ordered) >= 2 and index == len(ordered) - 2:
-                loc, dtype = f"PS-{rsp.number}: A/C LOSS", "Supervisory"
-            elif len(ordered) >= 2 and index == len(ordered) - 1:
-                loc, dtype = f"PS-{rsp.number}: BATT. TRBL", "Supervisory"
+            if mz is not None:
+                if mz.is_spare:
+                    loc, dtype = "SPARE", "Spare"
+                else:
+                    loc = mz.description
+                    dtype = "Supervisory" if (mz.is_ps_ac or mz.is_ps_batt) else "Motion"
             else:
-                loc, dtype = "SPARE", "Spare"
+                # Master truth: a point the Master sheet leaves blank stays blank in
+                # the editor (shown as FILL IN) instead of inventing SPARE / PS text.
+                loc = ""
+                dtype = ("Supervisory" if len(ordered) >= 2
+                         and index >= len(ordered) - 2 else "Motion")
             design.zones.append(ZoneInfo(number=number, location=loc,
                                          device_type=dtype, partition=1))
             existing.add(number)
@@ -461,8 +465,16 @@ def normalize_zone_descriptions(design: DMPDesign) -> None:
 
     Step 1 runs first so the supervisory zones carry non-blank labels and are
     left untouched by step 2.
+
+    Designs whose descriptions came from a worksheet Master sheet are left
+    alone: Master is the source of truth, so its labels (including a PS-N
+    pair that sits in another expander's block) and its blank cells stay
+    exactly as written.
     """
     from validation import _PLACEHOLDER_RE
+
+    if design.master_zones_source == "master":
+        return
 
     by_number = {z.number: z for z in design.zones}
 
@@ -508,7 +520,10 @@ def sync_master_zones(design: DMPDesign) -> None:
     """
     if design.zones:
         design.master_zones = _master_zones_from_point_info(design.zones, design.rsps)
-        design.master_zones_source = "point_info"
+        # Keep the provenance of a Master-sheet import so a later session load
+        # doesn't run the legacy positional normalization over its descriptions.
+        if design.master_zones_source != "master":
+            design.master_zones_source = "point_info"
 
 
 # -------- save / load --------

@@ -531,17 +531,19 @@ def test_ensure_editable_zones_preserves_existing_and_fills_installed_points():
     ensure_editable_zones(design)
     by_num = {z.number: z for z in design.zones}
     # Existing zone rows are kept as-is; missing points of the two installed
-    # RSPs (501-532) are added once as SPARE / paired power-supply labels.
+    # RSPs (501-532) are added once with blank descriptions (Master truth), last
+    # two points of each expander flagged Supervisory.
     for number, zone in existing.items():
         assert by_num[number] is zone
     assert len(design.zones) == len(by_num) == 32
     assert by_num[501].location == "FACP ROOM"
     assert by_num[515].location == "PS-1: A/C LOSS"
-    assert by_num[503].location == "SPARE" and by_num[503].device_type == "Spare"
-    assert by_num[517].location == "SPARE"
-    assert by_num[531].location == "PS-2: A/C LOSS"
+    assert by_num[503].location == "" and by_num[503].device_type == "Motion"
+    assert by_num[517].location == "" and by_num[517].device_type == "Motion"
+    assert by_num[531].location == ""
     assert by_num[531].device_type == "Supervisory"
-    assert by_num[532].location == "PS-2: BATT. TRBL"
+    assert by_num[532].location == ""
+    assert by_num[532].device_type == "Supervisory"
     # Idempotent: a second pass adds nothing.
     ensure_editable_zones(design)
     assert len(design.zones) == 32
@@ -578,7 +580,9 @@ def test_sync_master_zones_preserves_ps_phrases():
     assert by_num[515].is_ps_ac and by_num[515].description == "PS-1: A/C LOSS"
     assert by_num[516].is_ps_batt and by_num[516].description == "PS-1: BATT. TRBL"
     assert by_num[501].description == "FACP ROOM" and by_num[501].rsp_number == 1
-    assert design.master_zones_source == "point_info"
+    # A design whose descriptions came from a worksheet Master keeps that
+    # provenance, so editor-entry normalization never rewrites its labels.
+    assert design.master_zones_source == "master"
 
 
 def test_sync_then_serialize_round_trip():

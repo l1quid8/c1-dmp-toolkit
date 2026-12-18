@@ -659,6 +659,10 @@ def _master_zones_from_point_info(zones: list[ZoneInfo], rsps: list[RSP]) -> lis
                 number=zi.number, description="SPARE",
                 rsp_number=None, is_spare=True,
             ))
+        elif not loc:
+            # Master truth: a blank description stays blank — sitting in a
+            # supervisory position does not turn it into a PS label.
+            out.append(Zone(number=zi.number, description="", rsp_number=rsp_num))
         elif dtype == "supervisory" or "TROUBLE" in loc_up:
             # Prefer the number already typed in the label: a supervisory row can sit
             # outside every RSP's range (rooms moved, PS rows left behind), where

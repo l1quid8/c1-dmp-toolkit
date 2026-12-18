@@ -54,6 +54,34 @@ def test_master_only_descriptions_survive_with_editable_values_taking_priority(t
     assert {zone.number: zone.description for zone in reread.master_zones} == expected
 
 
+def test_shifted_master_ps_labels_and_blank_rows_survive_round_trip(tmp_path):
+    """Master truth: a PS-N pair can label the previous expander's last two points,
+    and an expander's range can be blank. Exporting must write those descriptions
+    back verbatim — no positional renumbering, SPARE fill, or bare PS-0."""
+    design = DMPDesign()
+    ranges = [(601, 616), (617, 632), (633, 648), (649, 664)]
+    for i, (start, end) in enumerate(ranges):
+        design.rsps.append(RSP(5 + i, f"BUILDING {i + 1}", list(range(start, end + 1))))
+        for zone in range(start, end + 1):
+            if i == 3:
+                desc, dtype = "", ("Supervisory" if zone >= end - 1 else "Motion")
+            elif zone == end - 1:
+                desc, dtype = f"PS-{6 + i}: A/C LOSS", "Supervisory"
+            elif zone == end:
+                desc, dtype = f"PS-{6 + i}: BATT. TRBL", "Supervisory"
+            else:
+                desc, dtype = f"ROOM {zone}", "Motion"
+            design.zones.append(ZoneInfo(zone, desc, dtype))
+    output = tmp_path / "shifted-ps.xlsx"
+    write_dmp_xlsx(design, TEMPLATE, output)
+    reread = parse_dmp_worksheet(output)
+    descriptions = {zone.number: zone.description for zone in reread.master_zones}
+    assert descriptions[615] == "PS-6: A/C LOSS"
+    assert descriptions[631] == "PS-7: A/C LOSS"
+    assert descriptions[647] == "PS-8: A/C LOSS"
+    assert 649 not in descriptions and 663 not in descriptions  # blanks stay blank
+
+
 def test_supervisory_row_outside_every_rsp_keeps_its_ps_number(tmp_path):
     """Rooms can be moved off an expander while its power supply pair is left behind,
     so the PS rows no longer sit in any RSP range. Writing a bare 'PS-0' there loses
