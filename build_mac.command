@@ -59,6 +59,13 @@ echo "==> Building (this takes a few minutes)..."
     dmp_doorchart.spec
 
 # 6. Install to ~/Applications ----------------------------------------------
+# Re-check now: the app may have been opened while PyInstaller was building.
+# Replacing the bundle under a running app leaves that process executing the
+# old build in memory (so a fix never shows up), and can corrupt its reads.
+if pgrep -f "$DEST/$APP_NAME.app/Contents/MacOS/$APP_NAME" >/dev/null; then
+    echo "ERROR: $APP_NAME was opened during the build. Quit it and re-run." >&2
+    exit 1
+fi
 mkdir -p "$DEST"
 rm -rf "$DEST/$APP_NAME.app"
 cp -R "$BUILD_HOME/dist/$APP_NAME.app" "$DEST/"
